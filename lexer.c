@@ -3,19 +3,40 @@
 #include <unistd.h>
 #include <ctype.h>
 #include <stdbool.h>
+#include <stdlib.h>
 
 #define PATH "./test"
 #define SIZE 1024
 
 typedef struct trie {
-	char let;
-	struct trie* arr;
-	bool term;
+	struct trie* arr[256]; 
+	bool term; // Indicates terminal node
 	} trie;
 
 //0 succ, 1 fail
-int trie_insert(trie *t, char let) {
+//Note: assuming that char *word is null terminated string
+int trie_insert(trie *t, char *word) {
+	if (!t || !word) {
+		return 1;
+		}
+	int i = 0;
+	while (!t->term || word[i] != 0) {	
+		t = (t->arr)[word[i]];
+		i++;
+		}
 	
+	
+	while (word[i] != 0) {
+		trie *newTrie = calloc(1, sizeof(trie));
+		t->arr[word[i++]] = newTrie;
+		t = newTrie;	
+		}
+	
+	t->term = 1;
+
+	return 0;
+
+		
 	}
 
 int main(int argc, char **argv) {
