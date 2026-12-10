@@ -68,6 +68,8 @@ void trie_free(trie **root) {
     *root = NULL;
 }
 
+
+/*
 int main(void) {
     trie *t = NULL;
     if (trie_init(&t)) return 1;
@@ -82,3 +84,4 @@ int main(void) {
     trie_free(&t);
     return 0;
 }
+*/

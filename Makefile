@@ -1,7 +1,14 @@
 CC     = gcc
-CFLAGS = -Wall -Wextra -g
-TARGET = driver
-OBJS   = driver.o trie.o
+CFLAGS = -Wall -Wextra -g -I$(HDR_DIR)
+
+SRC_DIR = src
+BIN_DIR = bin
+HDR_DIR = headers
+
+TARGET = $(BIN_DIR)/driver
+SRCS   = $(wildcard $(SRC_DIR)/*.c)
+HDRS   = $(wildcard $(HDR_DIR)/*.h)
+OBJS   = $(SRCS:$(SRC_DIR)/%.c=$(BIN_DIR)/%.o)
 
 all: $(TARGET)
 
@@ -9,12 +16,12 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^
 
-# Compile steps: each .c becomes a .o on its own
-driver.o: driver.c trie.h
-	$(CC) $(CFLAGS) -c $<
+# Compile step: src/foo.c becomes bin/foo.o
+$(BIN_DIR)/%.o: $(SRC_DIR)/%.c $(HDRS) | $(BIN_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
 
-trie.o: trie.c trie.h
-	$(CC) $(CFLAGS) -c $<
+$(BIN_DIR):
+	mkdir -p $@
 
 clean:
 	rm -f $(OBJS) $(TARGET)
