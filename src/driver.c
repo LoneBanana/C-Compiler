@@ -1,17 +1,14 @@
+/* C -> tokens -> tree -> checked tree -> ARM-style assembly -> Verilog */
 #include <stdio.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <ctype.h>
-#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include "trie.h"
+#include <sys/stat.h>
+#include "asm2v.h"
+#include "codegen.h"
+#include "lexer.h"
 #include "parse_utils.h"
-
-#define PATH "./test"
-#define SIZE 1024
-
-
+#include "sema.h"
+#include "trie.h"
 
 static const char *kind_name(TokenKind k) {
 	switch (k) {
@@ -21,190 +18,147 @@ static const char *kind_name(TokenKind k) {
 	case TOK_OP:    return "OP";
 	case TOK_PUNCT: return "PUNCT";
 	case TOK_EOF:   return "EOF";
+	case TOK_CHAR:  return "CHAR";
 	}
 	return "?";
 }
 
-static int push(Token **toks, int *count, int *cap,
-                TokenKind kind, const char *start, int n, int line) {
-	if (*count == *cap) {
-		int new_cap = (*cap == 0) ? 16 : *cap * 2;
-		Token *tmp = realloc(*toks, new_cap * sizeof(Token));
-		if (tmp == NULL) {
-			fprintf(stderr, "error: out of memory\n");
-			return -1;
-			}
-		*toks = tmp;
-		*cap = new_cap;
+/* Reads a whole file into a string the caller frees. */
+static char *read_file(const char *path) {
+	FILE *f = fopen(path, "rb");
+	if (f == NULL) {
+		perror(path);
+		return NULL;
+	}
+	char *buf = NULL;
+	size_t len = 0, cap = 0;
+	for (;;) {
+		if (len + 1 >= cap) {
+			cap = cap ? cap * 2 : 4096;
+			char *tmp = realloc(buf, cap);
+			if (tmp == NULL) goto fail;
+			buf = tmp;
 		}
-
-	char *text = malloc(n + 1);
-	if (text == NULL) {
-		fprintf(stderr, "error: out of memory\n");
-		return -1;
-		}
-	memcpy(text, start, n);
-	text[n] = 0;
-
-	(*toks)[*count] = (Token) { kind, text, line };
-	(*count)++;
-	return 0;
-}
-
-void free_tokens(Token *toks, int count) {
-	for (int k = 0; k < count; k++) {
-		free(toks[k].text);
-		}
-	free(toks);
-}
-
-int lex(const char *buf, Token **out) {
-	Token *toks = NULL;
-	int count = 0;
-	int cap = 0;
-	int line = 1;
-	int i = 0;
-
-	*out = NULL;
-
-	while (buf[i] != 0) {
-		char c = buf[i];
-		int start = i;
-		int tok_line = line;
-
-		switch (c) {
-		case '\n':
-			line++;
-			i++;
-			break;
-
-		case ' ': case '\t': case '\r':
-			i++;
-			break;
-
-		case '"':
-			i++;
-			while (buf[i] != 0 && buf[i] != '"') {
-				if (buf[i] == '\n') {
-					line++;
-					}
-				i++;
-				}
-			if (buf[i] == 0) {
-				fprintf(stderr, "line %d: error: unterminated string\n", tok_line);
-				goto fail;
-				}
-			if (push(&toks, &count, &cap, TOK_STR, buf + start + 1, i - start - 1, tok_line)) goto fail;
-			i++;
-			break;
-
-		case '=': case '!': case '<': case '>':
-			i++;
-			if (buf[i] == '=') {
-				i++;
-				}
-			if (push(&toks, &count, &cap, TOK_OP, buf + start, i - start, tok_line)) goto fail;
-			break;
-
-		case '+': case '-': case '*': case '/': case '%':
-			i++;
-			if (push(&toks, &count, &cap, TOK_OP, buf + start, 1, tok_line)) goto fail;
-			break;
-
-		case '(': case ')': case '{': case '}':
-		case '[': case ']': case ';': case ',':
-			i++;
-			if (push(&toks, &count, &cap, TOK_PUNCT, buf + start, 1, tok_line)) goto fail;
-			break;
-
-		default:
-			if (isalpha((unsigned char) c) || c == '_') {
-				while (isalnum((unsigned char) buf[i]) || buf[i] == '_') {
-					i++;
-					}
-				if (push(&toks, &count, &cap, TOK_IDENT, buf + start, i - start, tok_line)) goto fail;
-			} else if (isdigit((unsigned char) c) ||
-			          (c == '.' && isdigit((unsigned char) buf[i + 1]))) {
-				bool seen_dot = false;
-				while (isdigit((unsigned char) buf[i]) || buf[i] == '.') {
-					if (buf[i] == '.') {
-						if (seen_dot) {
-							fprintf(stderr, "line %d: error: too many decimal points in number\n", tok_line);
-							goto fail;
-							}
-						seen_dot = true;
-						}
-					i++;
-					}
-				if (push(&toks, &count, &cap, TOK_NUM, buf + start, i - start, tok_line)) goto fail;
-			} else if (c == '.') {
-				i++;
-				if (push(&toks, &count, &cap, TOK_OP, buf + start, 1, tok_line)) goto fail;
-			} else {
-				fprintf(stderr, "line %d: error: unexpected character '%c'\n", tok_line, c);
-				goto fail;
-			}
-			break;
-			}
-		}
-
-	if (push(&toks, &count, &cap, TOK_EOF, "", 0, line)) goto fail;
-
-	*out = toks;
-	return count;
-
+		size_t n = fread(buf + len, 1, cap - len - 1, f);
+		if (n == 0) break;
+		len += n;
+	}
+	if (ferror(f)) goto fail;
+	fclose(f);
+	buf[len] = 0;
+	return buf;
 fail:
-	free_tokens(toks, count);
-	return -1;
+	fprintf(stderr, "error: cannot read %s\n", path);
+	fclose(f);
+	free(buf);
+	return NULL;
 }
 
+/* Front end and code generation: C file in, assembly file out. */
+static int compile_c(const char *c_path, const char *s_path, int verbose) {
+	char *source = read_file(c_path);
+	if (source == NULL) return -1;
+
+	trie *words = NULL; /* keywords, operators and their rules */
+	Token *tokens = NULL;
+	Node *program = NULL;
+	Symbol *symbols = NULL;
+	int result = -1;
+	int n = -1;
+
+	if (load_language(&words)) {
+		fprintf(stderr, "error: out of memory\n");
+		goto done;
+	}
+	n = lex(words, source, &tokens);
+	if (n < 0) goto done;
+	if (verbose) {
+		for (int k = 0; k < n; k++) {
+			printf("%-3d %-6s %s\n", tokens[k].line, kind_name(tokens[k].kind), tokens[k].text);
+		}
+		puts("----------");
+	}
+
+	program = parse_program(words, tokens);
+	if (program == NULL) goto done;
+	if (verbose) print_tree(program);
+
+	if (analyze(program, &symbols)) goto done;
+
+	FILE *out = fopen(s_path, "w");
+	if (out == NULL) {
+		perror(s_path);
+		goto done;
+	}
+	result = generate(program, out);
+	if (fclose(out)) result = -1;
+	if (result) remove(s_path);
+
+done:
+	free_symbols(symbols);
+	free_tree(program); /* the tree borrows the tokens, so it goes first */
+	if (n >= 0) free_tokens(tokens, n);
+	trie_free(&words);
+	free(source);
+	return result;
+}
+
+static int usage(const char *name) {
+	fprintf(stderr,
+	    "usage: %s [options] file.c | file.s\n"
+	    "  -o PREFIX   write PREFIX.s and PREFIX.v (default: bin/<name>)\n"
+	    "  -m WORDS    memory size of the hardware, in 32-bit words\n"
+	    "  -v          print the tokens and the syntax tree\n", name);
+	return 1;
+}
 
 int main(int argc, char **argv) {
+	const char *input = NULL, *prefix = NULL;
+	long mem_words = 0;
+	int verbose = 0;
 
-	char *file_path = PATH;
-	if (argc <= 1) { // Remember: default is args of 1
-		puts("No args inputted! Defaulting to PATH");
-		} else {
-		file_path = argv[1];
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "-v")) verbose = 1;
+		else if (!strcmp(argv[i], "-o") && i + 1 < argc) prefix = argv[++i];
+		else if (!strcmp(argv[i], "-m") && i + 1 < argc) {
+			char *end;
+			mem_words = strtol(argv[++i], &end, 10);
+			if (*end || mem_words < 16 || mem_words > 1L << 24) return usage(argv[0]);
 		}
-	int fd = open(file_path, O_RDONLY);
-
-	if (fd == -1) {
-		perror("Invalid file descriptor");
-		return 1;
-		}
-
-	char buf[SIZE];
-
-	int len = read(fd, buf, SIZE-1);
-	close(fd);
-
-	if (len < 0) {
-		perror("Unable to read");
-		return 2;
-		}
-
-	buf[len] = 0;
-
-	puts(buf);
-
-	puts("----------");
-
-	Token *tokens = NULL;
-	int n = lex(buf, &tokens);
-	if (n < 0) {
-		return 3;
-		}
-
-	for (int k = 0; k < n; k++) {
-		printf("%-3d %-6s %s\n", tokens[k].line, kind_name(tokens[k].kind), tokens[k].text);
-		}
-
-	free_tokens(tokens, n);
-
-		
-
-
-	return 0;
-
+		else if (argv[i][0] != '-' && input == NULL) input = argv[i];
+		else return usage(argv[0]);
 	}
+	if (input == NULL) return usage(argv[0]);
+
+	const char *dot = strrchr(input, '.');
+	if (dot == NULL || (strcmp(dot, ".c") && strcmp(dot, ".s"))) return usage(argv[0]);
+	int is_asm = strcmp(dot, ".s") == 0;
+
+	char base[1024], s_path[1100], v_path[1100];
+	if (prefix == NULL) {
+		const char *slash = strrchr(input, '/');
+		const char *name = slash ? slash + 1 : input;
+		mkdir("bin", 0755); /* fine if it already exists */
+		snprintf(base, sizeof base, "bin/%.*s", (int) (dot - name), name);
+		prefix = base;
+	}
+	snprintf(s_path, sizeof s_path, "%s.s", prefix);
+	snprintf(v_path, sizeof v_path, "%s.v", prefix);
+
+	if (!is_asm && compile_c(input, s_path, verbose)) return 1;
+
+	FILE *out = fopen(v_path, "w");
+	if (out == NULL) {
+		perror(v_path);
+		return 1;
+	}
+	int failed = asm_to_verilog(is_asm ? input : s_path, out, mem_words);
+	if (fclose(out)) failed = -1;
+	if (failed) {
+		remove(v_path);
+		return 1;
+	}
+	if (!is_asm) printf("wrote %s\n", s_path);
+	printf("wrote %s\n", v_path);
+	return 0;
+}

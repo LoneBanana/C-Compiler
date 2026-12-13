@@ -1,206 +1,961 @@
-/* Expression parser using two stacks (shunting-yard).
+/* The parser.
  *
- * operands:  finished subtrees
- * operators: operators and '(' still waiting for their right-hand side
+ * Every fixed word of the language is in a trie, and the end of each word
+ * points to a RuleNode saying how to use it.
+ *
+ * Statements: a rule holds the shape of its statement as a linked list of
+ * Parts. match() walks that list, recursing wherever the shape contains an
+ * expression or another statement. This is recursive descent driven by data.
+ *
+ * Expressions: two stacks (shunting-yard) of ExpressionNode.
+ *   numbers:   values, including finished subtrees
+ *   operators: operators, '(' and '?' still waiting for their right-hand side
+ *
+ * Declarations have no fixed shape, so they are ordinary C functions.
  */
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "parse_utils.h"
+#include "trie.h"
 
-/* Higher number binds tighter. 0 means "not a binary operator we support". */
-static int precedence(const Token *t) {
-	static const struct {
-		const char *text;
-		int level;
-	} table[] = {
-		{"=", 1},
-		{"==", 2}, {"!=", 2},
-		{"<", 3}, {">", 3}, {"<=", 3}, {">=", 3},
-		{"+", 4}, {"-", 4},
-		{"*", 5}, {"/", 5}, {"%", 5},
-	};
+/* ====================================================================== */
+/* The language                                                           */
+/* ====================================================================== */
 
-	if (t->kind != TOK_OP) return 0;
-	for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
-		if (strcmp(t->text, table[i].text) == 0) return table[i].level;
+/* Statements. The shape is what follows the first word:
+ *     word          exactly that word
+ *     EXPR:slot     an expression, which becomes that child of the node
+ *     STMT:slot     a statement
+ *     STMTS:slot    any number of statements and declarations, up to '}'
+ *     INIT:slot     the first clause of a for loop, with its ';'
+ *     [ ... ]       may be left out. If it does not start with a word, the
+ *                   shape must have a word right after the ']'
+ */
+static const struct {
+	const char *word;
+	NodeKind makes;
+	const char *shape;
+} statement_rules[] = {
+	{"if",       NODE_IF,       "( EXPR:left ) STMT:right [ else STMT:extra ]"},
+	{"while",    NODE_WHILE,    "( EXPR:left ) STMT:right"},
+	{"do",       NODE_DO,       "STMT:right while ( EXPR:left ) ;"},
+	{"for",      NODE_FOR,      "( INIT:extra [ EXPR:left ] ; [ EXPR:step ] ) STMT:right"},
+	{"return",   NODE_RETURN,   "[ EXPR:left ] ;"},
+	{"break",    NODE_BREAK,    ";"},
+	{"continue", NODE_CONTINUE, ";"},
+	{"{",        NODE_BLOCK,    "STMTS:left }"},
+	{";",        NODE_BLOCK,    ""},
+};
+
+/* Operators: how tightly each binds between two values, and whether it may
+ * also come before or after a single value. */
+enum { PREFIX = 1, POSTFIX = 2 };
+
+static const struct {
+	const char *word;
+	Precedence precedence;
+	int also;
+} operator_rules[] = {
+	{"=",  PREC_ASSIGN, 0},    {"+=", PREC_ASSIGN, 0},    {"-=",  PREC_ASSIGN, 0},
+	{"*=", PREC_ASSIGN, 0},    {"/=", PREC_ASSIGN, 0},    {"%=",  PREC_ASSIGN, 0},
+	{"&=", PREC_ASSIGN, 0},    {"|=", PREC_ASSIGN, 0},    {"^=",  PREC_ASSIGN, 0},
+	{"<<=", PREC_ASSIGN, 0},   {">>=", PREC_ASSIGN, 0},
+	{"?",  PREC_CONDITION, 0}, {":",  PREC_NONE, 0},
+	{"||", PREC_OR, 0},        {"&&", PREC_AND, 0},
+	{"|",  PREC_BIT_OR, 0},    {"^",  PREC_BIT_XOR, 0},   {"&",  PREC_BIT_AND, PREFIX},
+	{"==", PREC_EQUALITY, 0},  {"!=", PREC_EQUALITY, 0},
+	{"<",  PREC_COMPARE, 0},   {">",  PREC_COMPARE, 0},
+	{"<=", PREC_COMPARE, 0},   {">=", PREC_COMPARE, 0},
+	{"<<", PREC_SHIFT, 0},     {">>", PREC_SHIFT, 0},
+	{"+",  PREC_SUM, PREFIX},  {"-",  PREC_SUM, PREFIX},
+	{"*",  PREC_PRODUCT, PREFIX}, {"/", PREC_PRODUCT, 0}, {"%",  PREC_PRODUCT, 0},
+	{"!",  PREC_NONE, PREFIX}, {"~",  PREC_NONE, PREFIX},
+	{"++", PREC_NONE, PREFIX | POSTFIX}, {"--", PREC_NONE, PREFIX | POSTFIX},
+	{".",  PREC_NONE, 0},      {"->", PREC_NONE, 0},      /* read, not supported */
+};
+
+/* Words that need no more than a kind. */
+static const struct {
+	RuleKind kind;
+	const char *words;
+} other_rules[] = {
+	{RULE_TYPE,  "int char void signed unsigned"},
+	{RULE_ELSE,  "else"},
+	{RULE_PUNCT, "( ) } [ ] ,"},
+	{RULE_UNSUPPORTED, "struct union enum typedef switch case default goto sizeof "
+	                   "float double long short static const extern volatile register"},
+};
+
+/* ---------- building the trie ---------- */
+
+/* Copies the next space-separated word of *text. False at the end. */
+static bool next_word(const char **text, char *word, size_t size) {
+	*text += strspn(*text, " ");
+	size_t n = strcspn(*text, " ");
+	if (n == 0 || n >= size) return false;
+	memcpy(word, *text, n);
+	word[n] = '\0';
+	*text += n;
+	return true;
+}
+
+static PartKind blank_kind(const char *name) {
+	if (strcmp(name, "EXPR") == 0) return PART_EXPR;
+	if (strcmp(name, "STMT") == 0) return PART_STMT;
+	if (strcmp(name, "STMTS") == 0) return PART_STMTS;
+	return PART_INIT;
+}
+
+static Slot slot_named(const char *name) {
+	if (strcmp(name, "left") == 0) return SLOT_LEFT;
+	if (strcmp(name, "right") == 0) return SLOT_RIGHT;
+	if (strcmp(name, "extra") == 0) return SLOT_EXTRA;
+	return SLOT_STEP;
+}
+
+/* Turns a shape into a linked list, stopping at ']' or the end. Returns -1 if
+ * out of memory; whatever was built is already on the list, so it gets freed
+ * with the rule. */
+static int make_parts(const char **shape, Part **tail) {
+	char word[32];
+	while (next_word(shape, word, sizeof word) && strcmp(word, "]") != 0) {
+		Part *part = calloc(1, sizeof *part);
+		if (part == NULL) return -1;
+		*tail = part;
+		tail = &part->next;
+
+		char *colon = strchr(word, ':');
+		if (strcmp(word, "[") == 0) {
+			part->kind = PART_OPTIONAL;
+			if (make_parts(shape, &part->inner)) return -1;
+		} else if (colon != NULL) { /* a blank such as EXPR:left */
+			*colon = '\0';
+			part->kind = blank_kind(word);
+			part->slot = slot_named(colon + 1);
+		} else {
+			part->kind = PART_WORD;
+			part->word = strdup(word);
+			if (part->word == NULL) return -1;
+		}
 	}
 	return 0;
 }
 
-static bool is_punct(const Token *t, char c) {
-	return t->kind == TOK_PUNCT && t->text[0] == c;
+/* Files a new RuleNode in the trie under word. The trie owns it. */
+static RuleNode *add_word(trie *words, const char *word, RuleKind kind) {
+	RuleNode *rule = calloc(1, sizeof *rule);
+	if (rule == NULL) return NULL;
+	rule->kind = kind;
+	return trie_insert(words, word, rule) ? NULL : rule;
 }
 
-/* Should the operator on top of the stack be combined before pushing
- * `incoming`? '=' groups right to left (a = b = 1), the rest left to right. */
-static bool goes_first(const Token *top, const Token *incoming) {
-	if (strcmp(incoming->text, "=") == 0) {
-		return precedence(top) > precedence(incoming);
+#define COUNT(table) (sizeof table / sizeof *table)
+
+int load_language(trie **words) {
+	if (trie_init(words)) return -1;
+
+	for (size_t i = 0; i < COUNT(statement_rules); i++) {
+		RuleNode *rule = add_word(*words, statement_rules[i].word, RULE_STATEMENT);
+		if (rule == NULL) return -1;
+		rule->makes = statement_rules[i].makes;
+		const char *shape = statement_rules[i].shape;
+		if (make_parts(&shape, &rule->parts)) return -1;
 	}
-	return precedence(top) >= precedence(incoming);
+
+	for (size_t i = 0; i < COUNT(operator_rules); i++) {
+		RuleNode *rule = add_word(*words, operator_rules[i].word, RULE_OPERATOR);
+		if (rule == NULL) return -1;
+		rule->precedence = operator_rules[i].precedence;
+		rule->prefix = operator_rules[i].also & PREFIX;
+		rule->postfix = operator_rules[i].also & POSTFIX;
+		rule->makes = rule->precedence == PREC_ASSIGN ? NODE_ASSIGN
+		            : rule->precedence == PREC_CONDITION ? NODE_COND : NODE_BINARY;
+	}
+
+	for (size_t i = 0; i < COUNT(other_rules); i++) {
+		const char *list = other_rules[i].words;
+		char word[16];
+		while (next_word(&list, word, sizeof word)) {
+			if (add_word(*words, word, other_rules[i].kind) == NULL) return -1;
+		}
+	}
+	return 0;
 }
 
-static Node *new_node(const Token *tok, Node *left, Node *right) {
-	Node *n = malloc(sizeof *n);
+/* ====================================================================== */
+/* Parsing                                                                */
+/* ====================================================================== */
+
+typedef struct {
+	const trie *words;
+	const Token *toks;
+	int pos;           /* the next token to look at */
+} Parser;
+
+/* ---------- shared helpers ---------- */
+
+static Node *new_node(NodeKind kind, const Token *tok) {
+	Node *n = calloc(1, sizeof *n);
 	if (n == NULL) {
 		fprintf(stderr, "error: out of memory\n");
 		return NULL;
 	}
-	*n = (Node) { tok, left, right };
+	n->kind = kind;
+	n->tok = tok;
+	n->type = (Type) { TY_INT, 0, -1 };
 	return n;
 }
 
-static void free_node(Node *n) {
-	if (n == NULL) return;
-	free_node(n->left);
-	free_node(n->right);
-	free(n);
+void free_tree(Node *n) {
+	while (n != NULL) {
+		Node *next = n->next;
+		free_tree(n->left);
+		free_tree(n->right);
+		free_tree(n->extra);
+		free_tree(n->step);
+		free(n);
+		n = next;
+	}
 }
 
-typedef struct {
-	Node **operands;
-	const Token **operators;
-	int n_operands;
-	int n_operators;
-} Stacks;
+/* Keywords, operators and punctuation can have rules. Literals cannot, even a
+ * string that happens to spell one, such as ";". */
+static bool is_fixed(const Token *t) {
+	return t->kind == TOK_IDENT || t->kind == TOK_OP || t->kind == TOK_PUNCT;
+}
 
-/* Pops one operator and its two operands, and pushes the combined node. */
-static int combine(Stacks *s) {
-	const Token *op = s->operators[s->n_operators - 1];
-	Node *right = s->operands[s->n_operands - 1];
-	Node *left = s->operands[s->n_operands - 2];
+static bool is_word(const Token *t, const char *word) {
+	return is_fixed(t) && strcmp(t->text, word) == 0;
+}
 
-	if (strcmp(op->text, "=") == 0 && left->tok->kind != TOK_IDENT) {
-		fprintf(stderr, "line %d: error: left side of '=' must be a variable\n", op->line);
+/* The rule for a token, or NULL for names, literals and the end of input. */
+static const RuleNode *rule_for(const Parser *p, const Token *t) {
+	return is_fixed(t) ? trie_find(p->words, t->text) : NULL;
+}
+
+/* A name the programmer chose: an identifier that is not a keyword. */
+static bool is_name(const Parser *p, const Token *t) {
+	return t->kind == TOK_IDENT && rule_for(p, t) == NULL;
+}
+
+static bool is_type(const Parser *p, const Token *t) {
+	const RuleNode *rule = rule_for(p, t);
+	return rule != NULL && rule->kind == RULE_TYPE;
+}
+
+static const Token *peek(const Parser *p) {
+	return &p->toks[p->pos];
+}
+
+static void syntax_error(const Token *t, const char *expected) {
+	const char *found = t->kind == TOK_EOF ? "end of input" : t->text;
+	fprintf(stderr, "line %d: error: expected %s, found '%s'\n", t->line, expected, found);
+}
+
+/* Moves past `word`, or reports that it is missing. */
+static int expect(Parser *p, const char *word) {
+	if (!is_word(peek(p), word)) {
+		char quoted[16];
+		snprintf(quoted, sizeof quoted, "'%s'", word);
+		syntax_error(peek(p), quoted);
 		return -1;
 	}
-
-	Node *n = new_node(op, left, right);
-	if (n == NULL) return -1;
-
-	s->n_operators--;
-	s->n_operands--;
-	s->operands[s->n_operands - 1] = n;
+	p->pos++;
 	return 0;
 }
 
-static int syntax_error(const Token *t, const char *expected) {
-	const char *found = t->kind == TOK_EOF ? "end of input" : t->text;
-	fprintf(stderr, "line %d: error: expected %s, found '%s'\n", t->line, expected, found);
+static Node *unsupported(const Token *t) {
+	fprintf(stderr, "line %d: error: '%s' is not supported yet\n", t->line, t->text);
+	return NULL;
+}
+
+/* ---------- types ---------- */
+
+/* ["signed" | "unsigned"] ["int" | "char"]  |  "void" */
+static int base_type(Parser *p, BaseType *out) {
+	bool is_unsigned = is_word(peek(p), "unsigned");
+	bool is_signed = is_word(peek(p), "signed");
+	if (is_unsigned || is_signed) p->pos++;
+
+	if (is_word(peek(p), "char")) {
+		*out = is_unsigned ? TY_UCHAR : TY_CHAR;
+		p->pos++;
+	} else if (is_word(peek(p), "int")) {
+		*out = is_unsigned ? TY_UINT : TY_INT;
+		p->pos++;
+	} else if (is_unsigned || is_signed) {
+		*out = is_unsigned ? TY_UINT : TY_INT;
+	} else if (is_word(peek(p), "void")) {
+		*out = TY_VOID;
+		p->pos++;
+	} else {
+		syntax_error(peek(p), "a type");
+		return -1;
+	}
+	return 0;
+}
+
+static int stars(Parser *p) {
+	int n = 0;
+	while (is_word(peek(p), "*")) {
+		n++;
+		p->pos++;
+	}
+	return n;
+}
+
+/* ---------- expressions ---------- */
+
+typedef struct {
+	ExpressionNode *items;
+	int count, cap;
+} Stack;
+
+typedef struct {
+	Stack numbers;
+	Stack operators;
+} Stacks;
+
+/* Takes ownership of node: it is freed if it cannot be pushed. */
+static int push(Stack *s, Node *node, Precedence precedence) {
+	if (node == NULL) return -1;
+	if (s->count == s->cap) {
+		int cap = s->cap ? s->cap * 2 : 16;
+		ExpressionNode *tmp = realloc(s->items, cap * sizeof *tmp);
+		if (tmp == NULL) {
+			free_tree(node);
+			return -1;
+		}
+		s->items = tmp;
+		s->cap = cap;
+	}
+	s->items[s->count++] = (ExpressionNode) { node, precedence };
+	return 0;
+}
+
+static ExpressionNode *top(Stack *s) {
+	return s->count > 0 ? &s->items[s->count - 1] : NULL;
+}
+
+/* Pops one operator and its values, and pushes the result as a value. */
+static void combine(Stacks *s) {
+	Node *n = s->operators.items[--s->operators.count].node;
+	int arity = n->kind == NODE_UNARY || n->kind == NODE_CAST ? 1
+	          : n->kind == NODE_COND ? 3 : 2;
+
+	ExpressionNode *args = &s->numbers.items[s->numbers.count - arity];
+	n->left = args[0].node;
+	if (arity > 1) n->right = args[1].node;
+	if (arity > 2) n->extra = args[2].node;
+	args[0] = (ExpressionNode) { n, PREC_NONE };
+	s->numbers.count -= arity - 1;
+}
+
+/* The nearest '(' or '?' still open, or NULL if there is none. */
+static const Node *open_barrier(const Stacks *s) {
+	for (int k = s->operators.count - 1; k >= 0; k--) {
+		if (s->operators.items[k].precedence == PREC_NONE) return s->operators.items[k].node;
+	}
+	return NULL;
+}
+
+/* Combines until that '(' or '?' is on top. */
+static void combine_to_barrier(Stacks *s) {
+	while (top(&s->operators)->precedence > PREC_NONE) combine(s);
+}
+
+static Node *expression(Parser *p);
+
+/* name '(' [expression {',' expression}] ')' */
+static Node *call(Parser *p) {
+	Node *n = new_node(NODE_CALL, peek(p));
+	if (n == NULL) return NULL;
+	p->pos += 2; /* name and '(' */
+
+	Node **tail = &n->left;
+	if (is_word(peek(p), ")")) {
+		p->pos++;
+		return n;
+	}
+	for (;;) {
+		*tail = expression(p);
+		if (*tail == NULL) goto fail;
+		tail = &(*tail)->next;
+		if (!is_word(peek(p), ",")) break;
+		p->pos++;
+	}
+	if (expect(p, ")")) goto fail;
+	return n;
+
+fail:
+	free_tree(n);
+	return NULL;
+}
+
+/* Handles a token where a value is expected. Sets *got_value if one was read. */
+static int read_operand(Parser *p, Stacks *s, bool *got_value) {
+	const Token *t = peek(p);
+	const RuleNode *rule = rule_for(p, t);
+	*got_value = false;
+
+	if (is_name(p, t) && is_word(t + 1, "(")) {
+		*got_value = true;
+		return push(&s->numbers, call(p), PREC_NONE);
+	}
+	if (is_name(p, t) || t->kind == TOK_NUM || t->kind == TOK_CHAR || t->kind == TOK_STR) {
+		NodeKind kind = t->kind == TOK_IDENT ? NODE_NAME : t->kind == TOK_STR ? NODE_STR : NODE_NUM;
+		*got_value = true;
+		p->pos++;
+		return push(&s->numbers, new_node(kind, t), PREC_NONE);
+	}
+	if (is_word(t, "(") && is_type(p, t + 1)) { /* cast */
+		Type type = { TY_INT, 0, -1 };
+		p->pos++;
+		if (base_type(p, &type.base)) return -1;
+		type.ptr = stars(p);
+		if (expect(p, ")")) return -1;
+		Node *n = new_node(NODE_CAST, t);
+		if (n != NULL) n->type = type;
+		return push(&s->operators, n, PREC_UNARY);
+	}
+	if (rule != NULL && rule->prefix) {
+		p->pos++;
+		return push(&s->operators, new_node(NODE_UNARY, t), PREC_UNARY);
+	}
+	if (is_word(t, "(")) {
+		p->pos++;
+		return push(&s->operators, new_node(NODE_BINARY, t), PREC_NONE); /* barrier */
+	}
+	syntax_error(t, "a value or '('");
 	return -1;
 }
 
-int parse_expression(const Token *toks, int *pos, ExpressionNode *out) {
-	out->root = NULL;
-
-	/* Neither stack can hold more entries than the statement has tokens. */
-	int len = 1;
-	for (int k = *pos; toks[k].kind != TOK_EOF && !is_punct(&toks[k], ';'); k++) {
-		len++;
-	}
-
-	Stacks s = {
-		.operands = malloc(len * sizeof *s.operands),
-		.operators = malloc(len * sizeof *s.operators),
-	};
-	int result = -1;
-	int depth = 0;              /* number of unclosed '(' */
+static Node *expression(Parser *p) {
+	Stacks s = {0};
+	Node *root = NULL;
 	bool want_operand = true;   /* which kind of token is legal next */
-	int i = *pos;
 
-	if (s.operands == NULL || s.operators == NULL) {
-		fprintf(stderr, "error: out of memory\n");
-		goto done;
-	}
-
-	for (;; i++) {
-		const Token *t = &toks[i];
+	for (;;) {
+		const Token *t = peek(p);
+		const RuleNode *rule = rule_for(p, t);
+		const Node *barrier = open_barrier(&s);
 
 		if (want_operand) {
-			if (t->kind == TOK_IDENT || t->kind == TOK_NUM || t->kind == TOK_STR) {
-				Node *leaf = new_node(t, NULL, NULL);
-				if (leaf == NULL) goto done;
-				s.operands[s.n_operands++] = leaf;
-				want_operand = false;
-			} else if (is_punct(t, '(')) {
-				s.operators[s.n_operators++] = t;
-				depth++;
-			} else {
-				syntax_error(t, "a value or '('");
-				goto done;
+			bool got_value;
+			if (read_operand(p, &s, &got_value)) goto done;
+			want_operand = !got_value;
+		} else if (is_word(t, "[")) {
+			/* Indexing binds tighter than any waiting operator, so it
+			 * applies straight to the value on top. */
+			Node *n = new_node(NODE_INDEX, t);
+			if (n == NULL) goto done;
+			p->pos++;
+			n->left = top(&s.numbers)->node;
+			top(&s.numbers)->node = n;
+			if (!(n->right = expression(p)) || expect(p, "]")) goto done;
+		} else if (rule != NULL && rule->postfix) {
+			Node *n = new_node(NODE_POSTFIX, t);
+			if (n == NULL) goto done;
+			p->pos++;
+			n->left = top(&s.numbers)->node;
+			top(&s.numbers)->node = n;
+		} else if (is_word(t, "?")) {
+			while (s.operators.count > 0 && top(&s.operators)->precedence > PREC_CONDITION) {
+				combine(&s);
 			}
-		} else if (precedence(t) > 0) {
-			while (s.n_operators > 0
-			       && !is_punct(s.operators[s.n_operators - 1], '(')
-			       && goes_first(s.operators[s.n_operators - 1], t)) {
-				if (combine(&s)) goto done;
-			}
-			s.operators[s.n_operators++] = t;
+			if (push(&s.operators, new_node(rule->makes, t), PREC_NONE)) goto done; /* barrier */
+			p->pos++;
 			want_operand = true;
-		} else if (is_punct(t, ')') && depth > 0) {
-			while (!is_punct(s.operators[s.n_operators - 1], '(')) {
-				if (combine(&s)) goto done;
+		} else if (is_word(t, ":") && barrier != NULL && is_word(barrier->tok, "?")) {
+			combine_to_barrier(&s);
+			top(&s.operators)->precedence = PREC_CONDITION; /* now an operator */
+			p->pos++;
+			want_operand = true;
+		} else if (rule != NULL && rule->precedence > PREC_NONE) {
+			Precedence level = rule->precedence;
+			/* Combine what binds at least as tightly, and stop at anything
+			 * looser. Assignment groups right to left (a = b = 1), so for
+			 * it only what binds strictly tighter is combined. */
+			Precedence min = level == PREC_ASSIGN ? level + 1 : level;
+			while (s.operators.count > 0 && top(&s.operators)->precedence >= min) {
+				combine(&s);
 			}
-			s.n_operators--; /* discard the '(' */
-			depth--;
+			if (push(&s.operators, new_node(rule->makes, t), level)) goto done;
+			p->pos++;
+			want_operand = true;
+		} else if (is_word(t, ")") && barrier != NULL && is_word(barrier->tok, "(")) {
+			combine_to_barrier(&s);
+			free_tree(s.operators.items[--s.operators.count].node); /* discard the '(' */
+			p->pos++;
 		} else {
 			break; /* this token is not part of the expression */
 		}
 	}
 
 	/* What may legally follow an expression. */
-	const Token *end = &toks[i];
-	if (depth > 0) {
-		syntax_error(end, "')'");
+	const Token *end = peek(p);
+	const Node *barrier = open_barrier(&s);
+	if (barrier != NULL) {
+		syntax_error(end, is_word(barrier->tok, "(") ? "')'" : "':'");
 		goto done;
 	}
-	if (end->kind != TOK_EOF && !is_punct(end, ';') && !is_punct(end, ')')
-	    && !is_punct(end, ',') && !is_punct(end, '}')) {
+	if (end->kind != TOK_EOF && !is_word(end, ";") && !is_word(end, ")")
+	    && !is_word(end, ",") && !is_word(end, "}") && !is_word(end, "]")
+	    && !is_word(end, ":")) {
 		syntax_error(end, "an operator or end of expression");
 		goto done;
 	}
 
-	while (s.n_operators > 0) {
-		if (combine(&s)) goto done;
-	}
+	while (s.operators.count > 0) combine(&s);
 
-	out->root = s.operands[0];
-	s.n_operands = 0;
-	result = 0;
+	root = s.numbers.items[0].node;
+	s.numbers.count = 0;
 
 done:
-	for (int k = 0; k < s.n_operands; k++) {
-		free_node(s.operands[k]);
-	}
-	free(s.operands);
-	free(s.operators);
-	*pos = i;
-	return result;
+	for (int k = 0; k < s.numbers.count; k++) free_tree(s.numbers.items[k].node);
+	for (int k = 0; k < s.operators.count; k++) free_tree(s.operators.items[k].node);
+	free(s.numbers.items);
+	free(s.operators.items);
+	return root;
 }
 
-static void print_node(const Node *n) {
-	if (n->left == NULL) {
-		if (n->tok->kind == TOK_STR) {
-			printf("\"%s\"", n->tok->text);
-		} else {
-			fputs(n->tok->text, stdout);
-		}
-		return;
+/* ---------- declarations ---------- */
+
+/* '{' expression {',' expression} [','] '}' */
+static Node *init_list(Parser *p) {
+	Node *n = new_node(NODE_INIT_LIST, peek(p));
+	if (n == NULL) return NULL;
+	p->pos++;
+
+	Node **tail = &n->left;
+	while (!is_word(peek(p), "}")) {
+		*tail = expression(p);
+		if (*tail == NULL) goto fail;
+		tail = &(*tail)->next;
+		if (!is_word(peek(p), ",")) break;
+		p->pos++;
 	}
-	printf("(%s ", n->tok->text);
-	print_node(n->left);
-	putchar(' ');
-	print_node(n->right);
+	if (expect(p, "}")) goto fail;
+	return n;
+fail:
+	free_tree(n);
+	return NULL;
+}
+
+/* The part of a variable after its name: ['[' [size] ']'] ['=' value] */
+static int variable_suffix(Parser *p, Node *n) {
+	if (is_word(peek(p), "[")) {
+		p->pos++;
+		n->type.len = 0;
+		if (peek(p)->kind == TOK_NUM || peek(p)->kind == TOK_CHAR) {
+			if (peek(p)->value < 1 || peek(p)->value > 65536) {
+				fprintf(stderr, "line %d: error: array size must be between 1 and 65536\n", peek(p)->line);
+				return -1;
+			}
+			n->type.len = (int) peek(p)->value;
+			p->pos++;
+		}
+		if (expect(p, "]")) return -1;
+		if (is_word(peek(p), "[")) {
+			fprintf(stderr, "line %d: error: multi-dimensional arrays are not supported\n", peek(p)->line);
+			return -1;
+		}
+	}
+	if (is_word(peek(p), "=")) {
+		p->pos++;
+		n->left = is_word(peek(p), "{") ? init_list(p) : expression(p);
+		if (n->left == NULL) return -1;
+	}
+	return 0;
+}
+
+static Node *named(Parser *p, NodeKind kind, Type type) {
+	if (!is_name(p, peek(p))) {
+		syntax_error(peek(p), "a name");
+		return NULL;
+	}
+	Node *n = new_node(kind, peek(p));
+	if (n == NULL) return NULL;
+	n->type = type;
+	p->pos++;
+	return n;
+}
+
+/* After "type '*'* name": the rest of "int a = 1, *b, c[4];" */
+static Node *variables(Parser *p, BaseType base, Node *first) {
+	Node *decls = new_node(NODE_DECLS, first->tok);
+	if (decls == NULL) {
+		free_tree(first);
+		return NULL;
+	}
+	decls->left = first;
+
+	Node *last = first;
+	for (;;) {
+		if (variable_suffix(p, last)) goto fail;
+		if (!is_word(peek(p), ",")) break;
+		p->pos++;
+		Type type = { base, stars(p), -1 };
+		if (!(last->next = named(p, NODE_VAR, type))) goto fail;
+		last = last->next;
+	}
+	if (expect(p, ";")) goto fail;
+	return decls;
+fail:
+	free_tree(decls);
+	return NULL;
+}
+
+/* A variable declaration inside a block or a for loop. */
+static Node *local_declaration(Parser *p) {
+	Type type = { TY_INT, 0, -1 };
+	if (base_type(p, &type.base)) return NULL;
+	type.ptr = stars(p);
+	Node *first = named(p, NODE_VAR, type);
+	return first == NULL ? NULL : variables(p, type.base, first);
+}
+
+static Node *statement(Parser *p);
+
+/* At the top level:
+ * type name '(' [type [name] {',' ...}] ')' (block | ';'), or variables */
+static Node *declaration(Parser *p) {
+	const RuleNode *rule = rule_for(p, peek(p));
+	if (rule != NULL && rule->kind == RULE_UNSUPPORTED) return unsupported(peek(p));
+	if (!is_type(p, peek(p))) {
+		syntax_error(peek(p), "a declaration");
+		return NULL;
+	}
+	Type type = { TY_INT, 0, -1 };
+	if (base_type(p, &type.base)) return NULL;
+	type.ptr = stars(p);
+	Node *n = named(p, NODE_VAR, type);
+	if (n == NULL) return NULL;
+	if (!is_word(peek(p), "(")) return variables(p, type.base, n);
+
+	n->kind = NODE_FUNC;
+	p->pos++;
+	if (is_word(peek(p), "void") && is_word(peek(p) + 1, ")")) p->pos++;
+	Node **tail = &n->left;
+	if (!is_word(peek(p), ")")) {
+		for (;;) {
+			Type param = { TY_INT, 0, -1 };
+			if (base_type(p, &param.base)) goto fail;
+			param.ptr = stars(p);
+			*tail = new_node(NODE_PARAM, peek(p));
+			if (*tail == NULL) goto fail;
+			if (is_name(p, peek(p))) p->pos++;
+			else (*tail)->tok = NULL; /* prototypes may omit names */
+			if (is_word(peek(p), "[")) { /* int a[] means int *a */
+				p->pos++;
+				if (peek(p)->kind == TOK_NUM) p->pos++;
+				if (expect(p, "]")) goto fail;
+				param.ptr++;
+			}
+			(*tail)->type = param;
+			tail = &(*tail)->next;
+			if (!is_word(peek(p), ",")) break;
+			p->pos++;
+		}
+	}
+	if (expect(p, ")")) goto fail;
+	if (is_word(peek(p), ";")) {
+		p->pos++; /* prototype */
+		return n;
+	}
+	if (!is_word(peek(p), "{")) {
+		syntax_error(peek(p), "'{'");
+		goto fail;
+	}
+	if (!(n->right = statement(p))) goto fail;
+	return n;
+fail:
+	free_tree(n);
+	return NULL;
+}
+
+/* ---------- statements: walking the rules ---------- */
+
+/* expression ';' */
+static Node *expression_statement(Parser *p) {
+	Node *n = new_node(NODE_EXPR, peek(p));
+	if (n == NULL) return NULL;
+	if (!(n->left = expression(p)) || expect(p, ";")) {
+		free_tree(n);
+		return NULL;
+	}
+	return n;
+}
+
+/* The body of an if or a loop: any statement except a bare declaration. */
+static Node *body(Parser *p) {
+	const Token *start = peek(p);
+	Node *n = statement(p);
+	if (n != NULL && n->kind == NODE_DECLS) {
+		syntax_error(start, "a statement (put the declaration inside '{ }')");
+		free_tree(n);
+		return NULL;
+	}
+	return n;
+}
+
+/* Statements up to, but not including, the closing '}'. */
+static int statements(Parser *p, Node **tail) {
+	while (!is_word(peek(p), "}") && peek(p)->kind != TOK_EOF) {
+		if (!(*tail = statement(p))) return -1;
+		tail = &(*tail)->next;
+	}
+	return 0;
+}
+
+/* The first clause of a for loop: a declaration, an expression or nothing. */
+static int loop_init(Parser *p, Node **out) {
+	if (is_word(peek(p), ";")) {
+		p->pos++;
+		return 0;
+	}
+	*out = is_type(p, peek(p)) ? local_declaration(p) : expression_statement(p);
+	return *out != NULL ? 0 : -1;
+}
+
+/* Is an optional part there? If it begins with a word, such as `else`, look
+ * for that word. Otherwise it is there unless we have already reached the word
+ * that comes after it. */
+static bool present(const Parser *p, const Part *optional) {
+	const Part *first = optional->inner;
+	if (first->kind == PART_WORD) return is_word(peek(p), first->word);
+	return !is_word(peek(p), optional->next->word);
+}
+
+static Node **child(Node *n, Slot slot) {
+	switch (slot) {
+	case SLOT_LEFT:  return &n->left;
+	case SLOT_RIGHT: return &n->right;
+	case SLOT_EXTRA: return &n->extra;
+	default:         return &n->step;
+	}
+}
+
+/* Follows a shape part by part, filling in the children of n. */
+static int match(Parser *p, const Part *part, Node *n) {
+	for (; part != NULL; part = part->next) {
+		switch (part->kind) {
+		case PART_WORD:
+			if (expect(p, part->word)) return -1;
+			break;
+		case PART_EXPR:
+			if (!(*child(n, part->slot) = expression(p))) return -1;
+			break;
+		case PART_STMT:
+			if (!(*child(n, part->slot) = body(p))) return -1;
+			break;
+		case PART_STMTS:
+			if (statements(p, child(n, part->slot))) return -1;
+			break;
+		case PART_INIT:
+			if (loop_init(p, child(n, part->slot))) return -1;
+			break;
+		case PART_OPTIONAL:
+			if (present(p, part) && match(p, part->inner, n)) return -1;
+			break;
+		}
+	}
+	return 0;
+}
+
+static Node *statement(Parser *p) {
+	const Token *t = peek(p);
+	const RuleNode *rule = rule_for(p, t);
+
+	if (rule != NULL) {
+		switch (rule->kind) {
+		case RULE_STATEMENT: {
+			Node *n = new_node(rule->makes, t);
+			if (n == NULL) return NULL;
+			p->pos++; /* the word itself */
+			if (match(p, rule->parts, n)) {
+				free_tree(n);
+				return NULL;
+			}
+			return n;
+		}
+		case RULE_TYPE:
+			return local_declaration(p);
+		case RULE_ELSE:
+			fprintf(stderr, "line %d: error: 'else' without a matching 'if'\n", t->line);
+			return NULL;
+		case RULE_UNSUPPORTED:
+			return unsupported(t);
+		default:
+			break; /* an operator or bracket can start an expression */
+		}
+	}
+	return expression_statement(p);
+}
+
+/* ---------- entry points ---------- */
+
+int parse_expression(const trie *words, const Token *toks, int *pos, ExpressionNode *out) {
+	Parser p = { words, toks, *pos };
+	*out = (ExpressionNode) { expression(&p), PREC_NONE }; /* the result is a value */
+	*pos = p.pos;
+	return out->node != NULL ? 0 : -1;
+}
+
+Node *parse_program(const trie *words, const Token *toks) {
+	Parser p = { words, toks, 0 };
+	Node *program = new_node(NODE_PROGRAM, toks);
+	if (program == NULL) return NULL;
+
+	Node **tail = &program->left;
+	while (peek(&p)->kind != TOK_EOF) {
+		*tail = declaration(&p);
+		if (*tail == NULL) {
+			free_tree(program);
+			return NULL;
+		}
+		tail = &(*tail)->next;
+	}
+	return program;
+}
+
+/* ---------- printing ---------- */
+
+static void print_type(Type t) {
+	static const char *const names[] = { "void", "char", "unsigned char", "int", "unsigned" };
+	printf("%s", names[t.base]);
+	for (int k = 0; k < t.ptr; k++) putchar('*');
+}
+
+/* Expressions print on one line in prefix form: (+ 1 (* 2 3)) */
+static void print_expr(const Node *n) {
+	switch (n->kind) {
+	case NODE_NUM:
+	case NODE_NAME:
+		printf("%s", n->tok->text);
+		return;
+	case NODE_STR:
+		printf("\"%s\"", n->tok->text);
+		return;
+	case NODE_CALL:
+	case NODE_INIT_LIST:
+		if (n->kind == NODE_CALL) printf("(call %s", n->tok->text);
+		else printf("(list");
+		for (const Node *a = n->left; a != NULL; a = a->next) {
+			putchar(' ');
+			print_expr(a);
+		}
+		putchar(')');
+		return;
+	case NODE_CAST:
+		printf("(cast ");
+		print_type(n->type);
+		break;
+	case NODE_POSTFIX: printf("(post%s", n->tok->text); break;
+	case NODE_INDEX:   printf("(index"); break;
+	default:           printf("(%s", n->tok->text); break;
+	}
+	const Node *parts[] = { n->left, n->right, n->extra };
+	for (int k = 0; k < 3; k++) {
+		if (parts[k] == NULL) continue;
+		putchar(' ');
+		print_expr(parts[k]);
+	}
 	putchar(')');
 }
 
+/* Statements print one per line, with children indented. */
+static void print_stmt(const Node *n, int indent) {
+	if (n->kind == NODE_DECLS) {
+		for (const Node *v = n->left; v != NULL; v = v->next) print_stmt(v, indent);
+		return;
+	}
+	printf("%*s", indent, "");
+	switch (n->kind) {
+	case NODE_EXPR:
+		print_expr(n->left);
+		putchar('\n');
+		return;
+	case NODE_VAR:
+		printf("var ");
+		print_type(n->type);
+		printf(" %s", n->tok->text);
+		if (n->type.len >= 0) printf("[%d]", n->type.len);
+		if (n->left != NULL) {
+			printf(" = ");
+			print_expr(n->left);
+		}
+		putchar('\n');
+		return;
+	case NODE_RETURN:
+		printf("return");
+		if (n->left != NULL) {
+			putchar(' ');
+			print_expr(n->left);
+		}
+		putchar('\n');
+		return;
+	case NODE_BREAK:
+	case NODE_CONTINUE:
+		puts(n->tok->text);
+		return;
+	case NODE_IF:
+	case NODE_WHILE:
+	case NODE_DO:
+		printf("%s ", n->tok->text);
+		print_expr(n->left);
+		putchar('\n');
+		print_stmt(n->right, indent + 2);
+		if (n->extra != NULL) {
+			printf("%*selse\n", indent, "");
+			print_stmt(n->extra, indent + 2);
+		}
+		return;
+	case NODE_FOR:
+		printf("for ");
+		if (n->left != NULL) print_expr(n->left);
+		if (n->step != NULL) {
+			printf(" step ");
+			print_expr(n->step);
+		}
+		putchar('\n');
+		if (n->extra != NULL) print_stmt(n->extra, indent + 4);
+		print_stmt(n->right, indent + 2);
+		return;
+	case NODE_FUNC:
+		printf("func ");
+		print_type(n->type);
+		printf(" %s(", n->tok->text);
+		for (const Node *a = n->left; a != NULL; a = a->next) {
+			print_type(a->type);
+			printf(" %s%s", a->tok ? a->tok->text : "", a->next ? ", " : "");
+		}
+		printf(")\n");
+		if (n->right != NULL) print_stmt(n->right, indent + 2);
+		return;
+	case NODE_BLOCK:
+	case NODE_PROGRAM:
+		puts(n->kind == NODE_BLOCK ? "block" : "program");
+		for (const Node *c = n->left; c != NULL; c = c->next) {
+			print_stmt(c, indent + 2);
+		}
+		return;
+	default:
+		print_expr(n);
+		putchar('\n');
+	}
+}
+
+void print_tree(const Node *n) {
+	if (n != NULL) print_stmt(n, 0);
+}
+
 void print_expression(const ExpressionNode *expr) {
-	if (expr->root != NULL) print_node(expr->root);
+	if (expr->node != NULL) print_expr(expr->node);
 }
 
 void free_expression(ExpressionNode *expr) {
-	free_node(expr->root);
-	expr->root = NULL;
+	free_tree(expr->node);
+	expr->node = NULL;
 }

@@ -1,43 +1,133 @@
 #ifndef PARSE_UTILS_H
 #define PARSE_UTILS_H
 
+#include <stdbool.h>
+
+/* ---------- precedence ---------- */
+
+/* How tightly an operator binds, loosest first. Everything that is not part of
+ * this list (values, keywords, brackets) is PREC_NONE, one below the loosest. */
+typedef enum {
+	PREC_NONE,
+	PREC_ASSIGN,      /* = += -= ... */
+	PREC_CONDITION,   /* ?: */
+	PREC_OR,          /* || */
+	PREC_AND,         /* && */
+	PREC_BIT_OR,      /* | */
+	PREC_BIT_XOR,     /* ^ */
+	PREC_BIT_AND,     /* & */
+	PREC_EQUALITY,    /* == != */
+	PREC_COMPARE,     /* < > <= >= */
+	PREC_SHIFT,       /* << >> */
+	PREC_SUM,         /* + - */
+	PREC_PRODUCT,     /* * / % */
+	PREC_UNARY        /* -x !x *p &x ++x (int)x */
+} Precedence;
+
+/* ---------- tokens ---------- */
+
 typedef enum {
 	TOK_IDENT,
 	TOK_NUM,
 	TOK_STR,
 	TOK_OP,
 	TOK_PUNCT,
-	TOK_EOF
+	TOK_EOF,
+	TOK_CHAR
 } TokenKind;
 
 typedef struct {
 	TokenKind kind;
 	char *text;
 	int line;
+	long value;   /* TOK_NUM, TOK_CHAR: the value. TOK_STR: the length */
 } Token;
 
-/* One node of the tree. Leaves (identifier, number, string) have no children.
- * Operator nodes have both. The node borrows its token, so the token array
- * must outlive the tree. */
-typedef struct Node {
-	const Token *tok;
-	struct Node *left;
-	struct Node *right;
-} Node;
+/* ---------- types ---------- */
+
+typedef enum { TY_VOID, TY_CHAR, TY_UCHAR, TY_INT, TY_UINT } BaseType;
 
 typedef struct {
-	Node *root; /* the shape of the tree encodes the order of evaluation */
+	BaseType base;
+	int ptr;      /* number of '*' */
+	int len;      /* -1: not an array. 0: size comes from the initializer */
+} Type;
+
+/* ---------- tree ---------- */
+
+typedef enum {
+	/* expressions */
+	NODE_NUM,        /* tok: number or character */
+	NODE_STR,        /* tok: string */
+	NODE_NAME,       /* tok: identifier */
+	NODE_BINARY,     /* tok: operator; left, right */
+	NODE_ASSIGN,     /* tok: = += ...; left, right */
+	NODE_UNARY,      /* tok: ! - ~ + * & ++ --; left */
+	NODE_POSTFIX,    /* tok: ++ --; left */
+	NODE_COND,       /* left ? right : extra */
+	NODE_CAST,       /* type: target; left */
+	NODE_INDEX,      /* left[right] */
+	NODE_CALL,       /* tok: function name; left: first argument */
+	/* statements */
+	NODE_EXPR,       /* left: expression */
+	NODE_IF,         /* left: condition; right: then; extra: else or NULL */
+	NODE_WHILE,      /* left: condition; right: body */
+	NODE_DO,         /* left: condition; right: body */
+	NODE_FOR,        /* extra: init; left: condition; step; right: body */
+	NODE_BREAK,
+	NODE_CONTINUE,
+	NODE_RETURN,     /* left: value or NULL */
+	NODE_BLOCK,      /* left: first statement */
+	/* declarations */
+	NODE_DECLS,      /* left: first NODE_VAR of one declaration */
+	NODE_VAR,        /* tok: name; type; left: initial value or NULL */
+	NODE_INIT_LIST,  /* left: first value inside { } */
+	NODE_PARAM,      /* tok: name; type */
+	NODE_FUNC,       /* tok: name; type: returned; left: params; right: body or NULL */
+	NODE_PROGRAM     /* left: first declaration */
+} NodeKind;
+
+struct Symbol;
+
+/* Nodes borrow their tokens, so the token array must outlive the tree.
+ * Lists (statements, arguments, parameters) are chained through `next`. */
+typedef struct Node {
+	NodeKind kind;
+	const Token *tok;
+	Type type;            /* declarations: declared. expressions: set by sema */
+	struct Node *left;
+	struct Node *right;
+	struct Node *extra;
+	struct Node *step;
+	struct Node *next;
+	struct Symbol *sym;   /* set by sema on names, calls and declarations */
+} Node;
+
+/* One item on the expression parser's stacks. */
+typedef struct {
+	Node *node;             /* a value, or an operator with no operands yet */
+	Precedence precedence;  /* PREC_NONE: a value, or a '(' or '?' that
+	                           nothing may combine past */
 } ExpressionNode;
+
+struct trie; /* every fixed word of the language and its rule, see trie.h */
+
+/* Fills *words with all keywords, operators and punctuation. Free it with
+ * trie_free. Returns -1 if out of memory. */
+int load_language(struct trie **words);
 
 /* Parses one expression starting at toks[*pos]. The token array must end in
  * TOK_EOF. On success returns 0 and leaves *pos on the first token after the
- * expression (such as ';'). On a syntax error prints a message, returns -1 and
- * leaves *pos on the offending token. */
-int parse_expression(const Token *toks, int *pos, ExpressionNode *out);
+ * expression (such as ';'). */
+int parse_expression(const struct trie *words, const Token *toks, int *pos, ExpressionNode *out);
 
-/* Prints the tree in prefix form, e.g. (+ 1 (* 2 3)) */
+/* Parses a whole file. Returns NULL after printing a syntax error. */
+Node *parse_program(const struct trie *words, const Token *toks);
+
+void print_tree(const Node *n);
+void free_tree(Node *n);
+
 void print_expression(const ExpressionNode *expr);
-
 void free_expression(ExpressionNode *expr);
 
 #endif

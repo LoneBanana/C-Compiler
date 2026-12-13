@@ -27,3 +27,15 @@ clean:
 	rm -f $(OBJS) $(TARGET)
 
 .PHONY: all clean
+
+# Compile a program to Verilog and simulate it (needs Icarus Verilog):
+#   make sim PROG=examples/primes.c
+PROG ?= examples/primes.c
+NAME = $(basename $(notdir $(PROG)))
+
+sim: $(TARGET)
+	$(TARGET) -o $(BIN_DIR)/$(NAME) $(PROG)
+	iverilog -o $(BIN_DIR)/$(NAME).vvp verilog/tb.v $(BIN_DIR)/$(NAME).v
+	vvp $(BIN_DIR)/$(NAME).vvp
+
+.PHONY: sim
