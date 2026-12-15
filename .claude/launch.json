@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "bench",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "../C-Compiler-code-generation-testing/sandbox", "start"],
+      "port": 8137
+    }
+  ]
+}
