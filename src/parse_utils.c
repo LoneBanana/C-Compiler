@@ -11,26 +11,36 @@
  *   numbers:   values, including finished subtrees
  *   operators: operators, '(' and '?' still waiting for their right-hand side
  *
- * Declarations have no fixed shape, so they are ordinary C functions.
+ * typedef has a fixed shape too, so it is a rule like the statements. Variable
+ * and function declarations do not: they are ordinary C functions.
+ *
+ * typedef means the parser must remember names: "T * x;" declares x if T is a
+ * type and multiplies if T is a variable. So it keeps a scoped symbol table of
+ * its own, the same threaded tries that semantic analysis uses.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "parse_utils.h"
+#include "symtab.h"
 #include "trie.h"
+#include "types.h"
 
 /* ====================================================================== */
 /* The language                                                           */
 /* ====================================================================== */
 
-/* Statements. The shape is what follows the first word:
+/* Statements and typedef. The shape is what follows the first word:
  *     word          exactly that word
  *     EXPR:slot     an expression, which becomes that child of the node
  *     STMT:slot     a statement
  *     STMTS:slot    any number of statements and declarations, up to '}'
  *     INIT:slot     the first clause of a for loop, with its ';'
+ *     TYPE          a type, such as `unsigned long` or an earlier typedef name
+ *     NEWTYPE       '*'s, a name and [size], which becomes a name for TYPE
  *     [ ... ]       may be left out. If it does not start with a word, the
  *                   shape must have a word right after the ']'
+ *     *[ ... ]      any number of times. It must start with a word
  */
 static const struct {
 	const char *word;
@@ -46,6 +56,8 @@ static const struct {
 	{"continue", NODE_CONTINUE, ";"},
 	{"{",        NODE_BLOCK,    "STMTS:left }"},
 	{";",        NODE_BLOCK,    ""},
+	/* makes no code, so the node is an empty list of declarations */
+	{"typedef",  NODE_DECLS,    "TYPE NEWTYPE *[ , NEWTYPE ] ;"},
 };
 
 /* Operators: how tightly each binds between two values, and whether it may
@@ -80,11 +92,11 @@ static const struct {
 	RuleKind kind;
 	const char *words;
 } other_rules[] = {
-	{RULE_TYPE,  "int char void signed unsigned"},
+	{RULE_TYPE,  "int char void signed unsigned short long float double"},
 	{RULE_ELSE,  "else"},
 	{RULE_PUNCT, "( ) } [ ] ,"},
-	{RULE_UNSUPPORTED, "struct union enum typedef switch case default goto sizeof "
-	                   "float double long short static const extern volatile register"},
+	{RULE_UNSUPPORTED, "struct union enum switch case default goto sizeof "
+	                   "static const extern volatile register"},
 };
 
 /* ---------- building the trie ---------- */
@@ -129,6 +141,13 @@ static int make_parts(const char **shape, Part **tail) {
 		if (strcmp(word, "[") == 0) {
 			part->kind = PART_OPTIONAL;
 			if (make_parts(shape, &part->inner)) return -1;
+		} else if (strcmp(word, "*[") == 0) {
+			part->kind = PART_REPEAT;
+			if (make_parts(shape, &part->inner)) return -1;
+		} else if (strcmp(word, "TYPE") == 0) {
+			part->kind = PART_TYPE;
+		} else if (strcmp(word, "NEWTYPE") == 0) {
+			part->kind = PART_NEWTYPE;
 		} else if (colon != NULL) { /* a blank such as EXPR:left */
 			*colon = '\0';
 			part->kind = blank_kind(word);
@@ -191,6 +210,8 @@ typedef struct {
 	const trie *words;
 	const Token *toks;
 	int pos;           /* the next token to look at */
+	SymTab names;      /* typedef names, and variables that hide them */
+	Symbol *symbols;   /* everything in `names`, to be freed */
 } Parser;
 
 /* ---------- shared helpers ---------- */
@@ -239,9 +260,16 @@ static bool is_name(const Parser *p, const Token *t) {
 	return t->kind == TOK_IDENT && rule_for(p, t) == NULL;
 }
 
+/* The typedef this token names where we are now, or NULL. */
+static const Symbol *type_name(const Parser *p, const Token *t) {
+	if (!is_name(p, t)) return NULL;
+	const Symbol *sym = lookup(&p->names, t->text);
+	return sym != NULL && sym->kind == SYM_TYPE ? sym : NULL;
+}
+
 static bool is_type(const Parser *p, const Token *t) {
 	const RuleNode *rule = rule_for(p, t);
-	return rule != NULL && rule->kind == RULE_TYPE;
+	return (rule != NULL && rule->kind == RULE_TYPE) || type_name(p, t) != NULL;
 }
 
 static const Token *peek(const Parser *p) {
@@ -270,39 +298,101 @@ static Node *unsupported(const Token *t) {
 	return NULL;
 }
 
+/* ---------- names ---------- */
+
+/* Records a name in the current scope: a typedef, or a variable hiding one. */
+static int remember(Parser *p, SymbolKind kind, const char *name, Type type, int line) {
+	Symbol *old = lookup_current(&p->names, name);
+	if (old != NULL) {
+		if (kind == SYM_TYPE || old->kind == SYM_TYPE) {
+			fprintf(stderr, "line %d: error: '%s' is already declared on line %d\n", line, name, old->line);
+			return -1;
+		}
+		return 0; /* two variables of one name: semantic analysis reports it */
+	}
+	Symbol *sym = calloc(1, sizeof *sym);
+	if (sym == NULL) return -1;
+	sym->kind = kind;
+	sym->name = name;
+	sym->type = type;
+	sym->line = line;
+	sym->all = p->symbols;
+	p->symbols = sym;
+	return declare(&p->names, sym);
+}
+
 /* ---------- types ---------- */
 
-/* ["signed" | "unsigned"] ["int" | "char"]  |  "void" */
-static int base_type(Parser *p, BaseType *out) {
-	bool is_unsigned = is_word(peek(p), "unsigned");
-	bool is_signed = is_word(peek(p), "signed");
-	if (is_unsigned || is_signed) p->pos++;
+/* The type words of a declaration, in any order, as in "unsigned long int";
+ * or one typedef name. */
+static int base_type(Parser *p, Type *out) {
+	static const char *const words[] = { "void", "char", "short", "int", "long", "float", "double",
+	                                     "signed", "unsigned" };
+	enum { VOID, CHAR, SHORT, INT, LONG, FLOAT, DOUBLE, SIGNED, UNSIGNED, WORDS };
+	int seen[WORDS] = {0};
+	int total = 0;
+	const Token *start = peek(p);
 
-	if (is_word(peek(p), "char")) {
-		*out = is_unsigned ? TY_UCHAR : TY_CHAR;
+	const Symbol *named_type = type_name(p, start);
+	if (named_type != NULL) {
+		*out = named_type->type;
 		p->pos++;
-	} else if (is_word(peek(p), "int")) {
-		*out = is_unsigned ? TY_UINT : TY_INT;
+		return 0;
+	}
+	for (;;) {
+		int w = 0;
+		while (w < WORDS && !is_word(peek(p), words[w])) w++;
+		if (w == WORDS) break;
+		seen[w]++;
+		total++;
 		p->pos++;
-	} else if (is_unsigned || is_signed) {
-		*out = is_unsigned ? TY_UINT : TY_INT;
-	} else if (is_word(peek(p), "void")) {
-		*out = TY_VOID;
-		p->pos++;
-	} else {
-		syntax_error(peek(p), "a type");
+	}
+	if (total == 0) {
+		syntax_error(start, "a type");
 		return -1;
 	}
+
+	bool is_unsigned = seen[UNSIGNED] > 0;
+	int sign = seen[SIGNED] + seen[UNSIGNED];
+	BaseType base = TY_INT;
+	bool ok = sign <= 1 && seen[LONG] <= 2;
+	for (int w = 0; w < WORDS; w++) ok = ok && (w == LONG || seen[w] <= 1);
+
+	if (seen[VOID] || seen[FLOAT] || seen[DOUBLE]) {
+		ok = ok && total == 1;
+		base = seen[VOID] ? TY_VOID : seen[FLOAT] ? TY_FLOAT : TY_DOUBLE;
+	} else if (seen[CHAR]) {
+		ok = ok && total == 1 + sign;
+		base = is_unsigned ? TY_UCHAR : TY_CHAR;
+	} else if (seen[SHORT]) {
+		ok = ok && total == 1 + sign + seen[INT];
+		base = is_unsigned ? TY_USHORT : TY_SHORT;
+	} else if (seen[LONG] == 2) {
+		base = is_unsigned ? TY_ULLONG : TY_LLONG;
+	} else if (seen[LONG] == 1) {
+		base = is_unsigned ? TY_ULONG : TY_LONG;
+	} else {
+		base = is_unsigned ? TY_UINT : TY_INT;
+	}
+	if (!ok) {
+		fprintf(stderr, "line %d: error: these type words do not go together\n", start->line);
+		return -1;
+	}
+	*out = basic(base);
 	return 0;
 }
 
-static int stars(Parser *p) {
-	int n = 0;
+/* Reads any '*'s and adds them to the type. */
+static int stars(Parser *p, Type *type) {
 	while (is_word(peek(p), "*")) {
-		n++;
+		if (is_array(*type)) {
+			fprintf(stderr, "line %d: error: pointers to arrays are not supported\n", peek(p)->line);
+			return -1;
+		}
+		type->ptr++;
 		p->pos++;
 	}
-	return n;
+	return 0;
 }
 
 /* ---------- expressions ---------- */
@@ -403,17 +493,20 @@ static int read_operand(Parser *p, Stacks *s, bool *got_value) {
 		*got_value = true;
 		return push(&s->numbers, call(p), PREC_NONE);
 	}
-	if (is_name(p, t) || t->kind == TOK_NUM || t->kind == TOK_CHAR || t->kind == TOK_STR) {
+	if (is_name(p, t) || t->kind == TOK_NUM || t->kind == TOK_FNUM || t->kind == TOK_CHAR || t->kind == TOK_STR) {
 		NodeKind kind = t->kind == TOK_IDENT ? NODE_NAME : t->kind == TOK_STR ? NODE_STR : NODE_NUM;
 		*got_value = true;
 		p->pos++;
 		return push(&s->numbers, new_node(kind, t), PREC_NONE);
 	}
 	if (is_word(t, "(") && is_type(p, t + 1)) { /* cast */
-		Type type = { TY_INT, 0, -1 };
+		Type type = basic(TY_INT);
 		p->pos++;
-		if (base_type(p, &type.base)) return -1;
-		type.ptr = stars(p);
+		if (base_type(p, &type) || stars(p, &type)) return -1;
+		if (is_array(type)) {
+			fprintf(stderr, "line %d: error: cannot cast to an array\n", t->line);
+			return -1;
+		}
 		if (expect(p, ")")) return -1;
 		Node *n = new_node(NODE_CAST, t);
 		if (n != NULL) n->type = type;
@@ -543,17 +636,21 @@ fail:
 	return NULL;
 }
 
-/* The part of a variable after its name: ['[' [size] ']'] ['=' value] */
-static int variable_suffix(Parser *p, Node *n) {
+/* ['[' [size] ']'] after a name */
+static int array_suffix(Parser *p, Type *type) {
 	if (is_word(peek(p), "[")) {
+		if (is_array(*type)) {
+			fprintf(stderr, "line %d: error: multi-dimensional arrays are not supported\n", peek(p)->line);
+			return -1;
+		}
 		p->pos++;
-		n->type.len = 0;
+		type->len = 0;
 		if (peek(p)->kind == TOK_NUM || peek(p)->kind == TOK_CHAR) {
 			if (peek(p)->value < 1 || peek(p)->value > 65536) {
 				fprintf(stderr, "line %d: error: array size must be between 1 and 65536\n", peek(p)->line);
 				return -1;
 			}
-			n->type.len = (int) peek(p)->value;
+			type->len = (int) peek(p)->value;
 			p->pos++;
 		}
 		if (expect(p, "]")) return -1;
@@ -562,6 +659,13 @@ static int variable_suffix(Parser *p, Node *n) {
 			return -1;
 		}
 	}
+	return 0;
+}
+
+/* The part of a variable after its name: ['[' [size] ']'] ['=' value] */
+static int variable_suffix(Parser *p, Node *n) {
+	if (array_suffix(p, &n->type)) return -1;
+	if (remember(p, SYM_VAR, n->tok->text, n->type, n->tok->line)) return -1;
 	if (is_word(peek(p), "=")) {
 		p->pos++;
 		n->left = is_word(peek(p), "{") ? init_list(p) : expression(p);
@@ -583,7 +687,7 @@ static Node *named(Parser *p, NodeKind kind, Type type) {
 }
 
 /* After "type '*'* name": the rest of "int a = 1, *b, c[4];" */
-static Node *variables(Parser *p, BaseType base, Node *first) {
+static Node *variables(Parser *p, Type base, Node *first) {
 	Node *decls = new_node(NODE_DECLS, first->tok);
 	if (decls == NULL) {
 		free_tree(first);
@@ -596,8 +700,8 @@ static Node *variables(Parser *p, BaseType base, Node *first) {
 		if (variable_suffix(p, last)) goto fail;
 		if (!is_word(peek(p), ",")) break;
 		p->pos++;
-		Type type = { base, stars(p), -1 };
-		if (!(last->next = named(p, NODE_VAR, type))) goto fail;
+		Type type = base;
+		if (stars(p, &type) || !(last->next = named(p, NODE_VAR, type))) goto fail;
 		last = last->next;
 	}
 	if (expect(p, ";")) goto fail;
@@ -609,11 +713,12 @@ fail:
 
 /* A variable declaration inside a block or a for loop. */
 static Node *local_declaration(Parser *p) {
-	Type type = { TY_INT, 0, -1 };
-	if (base_type(p, &type.base)) return NULL;
-	type.ptr = stars(p);
+	Type base = basic(TY_INT);
+	if (base_type(p, &base)) return NULL;
+	Type type = base;
+	if (stars(p, &type)) return NULL;
 	Node *first = named(p, NODE_VAR, type);
-	return first == NULL ? NULL : variables(p, type.base, first);
+	return first == NULL ? NULL : variables(p, base, first);
 }
 
 static Node *statement(Parser *p);
@@ -623,26 +728,34 @@ static Node *statement(Parser *p);
 static Node *declaration(Parser *p) {
 	const RuleNode *rule = rule_for(p, peek(p));
 	if (rule != NULL && rule->kind == RULE_UNSUPPORTED) return unsupported(peek(p));
+	/* typedef is the one rule that is also allowed out here */
+	if (rule != NULL && rule->kind == RULE_STATEMENT && rule->makes == NODE_DECLS) return statement(p);
 	if (!is_type(p, peek(p))) {
 		syntax_error(peek(p), "a declaration");
 		return NULL;
 	}
-	Type type = { TY_INT, 0, -1 };
-	if (base_type(p, &type.base)) return NULL;
-	type.ptr = stars(p);
+	Type base = basic(TY_INT);
+	if (base_type(p, &base)) return NULL;
+	Type type = base;
+	if (stars(p, &type)) return NULL;
 	Node *n = named(p, NODE_VAR, type);
 	if (n == NULL) return NULL;
-	if (!is_word(peek(p), "(")) return variables(p, type.base, n);
+	if (!is_word(peek(p), "(")) return variables(p, base, n);
+	if (is_array(type)) {
+		fprintf(stderr, "line %d: error: a function cannot return an array\n", n->tok->line);
+		free_tree(n);
+		return NULL;
+	}
 
 	n->kind = NODE_FUNC;
 	p->pos++;
+	if (remember(p, SYM_VAR, n->tok->text, type, n->tok->line) || enter_scope(&p->names)) goto fail_outer;
 	if (is_word(peek(p), "void") && is_word(peek(p) + 1, ")")) p->pos++;
 	Node **tail = &n->left;
 	if (!is_word(peek(p), ")")) {
 		for (;;) {
-			Type param = { TY_INT, 0, -1 };
-			if (base_type(p, &param.base)) goto fail;
-			param.ptr = stars(p);
+			Type param = basic(TY_INT);
+			if (base_type(p, &param) || stars(p, &param)) goto fail;
 			*tail = new_node(NODE_PARAM, peek(p));
 			if (*tail == NULL) goto fail;
 			if (is_name(p, peek(p))) p->pos++;
@@ -651,9 +764,14 @@ static Node *declaration(Parser *p) {
 				p->pos++;
 				if (peek(p)->kind == TOK_NUM) p->pos++;
 				if (expect(p, "]")) goto fail;
+				if (is_array(param)) goto fail;
+				param.ptr++;
+			} else if (is_array(param)) { /* so does a typedef'd array */
+				param.len = -1;
 				param.ptr++;
 			}
 			(*tail)->type = param;
+			if ((*tail)->tok && remember(p, SYM_VAR, (*tail)->tok->text, param, (*tail)->tok->line)) goto fail;
 			tail = &(*tail)->next;
 			if (!is_word(peek(p), ",")) break;
 			p->pos++;
@@ -662,15 +780,17 @@ static Node *declaration(Parser *p) {
 	if (expect(p, ")")) goto fail;
 	if (is_word(peek(p), ";")) {
 		p->pos++; /* prototype */
-		return n;
-	}
-	if (!is_word(peek(p), "{")) {
+	} else if (!is_word(peek(p), "{")) {
 		syntax_error(peek(p), "'{'");
 		goto fail;
+	} else if (!(n->right = statement(p))) {
+		goto fail;
 	}
-	if (!(n->right = statement(p))) goto fail;
+	exit_scope(&p->names);
 	return n;
 fail:
+	exit_scope(&p->names);
+fail_outer:
 	free_tree(n);
 	return NULL;
 }
@@ -719,6 +839,24 @@ static int loop_init(Parser *p, Node **out) {
 	return *out != NULL ? 0 : -1;
 }
 
+/* '*'* name ['[' size ']']. `type` is a copy, so in "typedef int *a, b;" the
+ * '*' belongs to a alone. */
+static int new_type(Parser *p, Type type) {
+	if (stars(p, &type)) return -1;
+	const Token *name = peek(p);
+	if (!is_name(p, name)) {
+		syntax_error(name, "a name for the type");
+		return -1;
+	}
+	p->pos++;
+	if (array_suffix(p, &type)) return -1;
+	if (type.len == 0) {
+		fprintf(stderr, "line %d: error: an array type needs a size\n", name->line);
+		return -1;
+	}
+	return remember(p, SYM_TYPE, name->text, type, name->line);
+}
+
 /* Is an optional part there? If it begins with a word, such as `else`, look
  * for that word. Otherwise it is there unless we have already reached the word
  * that comes after it. */
@@ -756,8 +894,19 @@ static int match(Parser *p, const Part *part, Node *n) {
 		case PART_INIT:
 			if (loop_init(p, child(n, part->slot))) return -1;
 			break;
+		case PART_TYPE:
+			if (base_type(p, &n->type)) return -1;
+			break;
+		case PART_NEWTYPE:
+			if (new_type(p, n->type)) return -1;
+			break;
 		case PART_OPTIONAL:
 			if (present(p, part) && match(p, part->inner, n)) return -1;
+			break;
+		case PART_REPEAT:
+			while (is_word(peek(p), part->inner->word)) {
+				if (match(p, part->inner, n)) return -1;
+			}
 			break;
 		}
 	}
@@ -774,7 +923,15 @@ static Node *statement(Parser *p) {
 			Node *n = new_node(rule->makes, t);
 			if (n == NULL) return NULL;
 			p->pos++; /* the word itself */
-			if (match(p, rule->parts, n)) {
+			/* blocks and for loops may declare names of their own */
+			bool scope = rule->makes == NODE_FOR || (rule->makes == NODE_BLOCK && rule->parts != NULL);
+			if (scope && enter_scope(&p->names)) {
+				free_tree(n);
+				return NULL;
+			}
+			int failed = match(p, rule->parts, n);
+			if (scope) exit_scope(&p->names);
+			if (failed) {
 				free_tree(n);
 				return NULL;
 			}
@@ -791,40 +948,57 @@ static Node *statement(Parser *p) {
 			break; /* an operator or bracket can start an expression */
 		}
 	}
+	if (type_name(p, t) != NULL) return local_declaration(p);
 	return expression_statement(p);
 }
 
 /* ---------- entry points ---------- */
 
+static void forget_names(Parser *p) {
+	symtab_free(&p->names);
+	while (p->symbols != NULL) {
+		Symbol *next = p->symbols->all;
+		free(p->symbols);
+		p->symbols = next;
+	}
+}
+
 int parse_expression(const trie *words, const Token *toks, int *pos, ExpressionNode *out) {
-	Parser p = { words, toks, *pos };
+	Parser p = { .words = words, .toks = toks, .pos = *pos };
+	if (symtab_init(&p.names)) return -1;
 	*out = (ExpressionNode) { expression(&p), PREC_NONE }; /* the result is a value */
+	forget_names(&p);
 	*pos = p.pos;
 	return out->node != NULL ? 0 : -1;
 }
 
 Node *parse_program(const trie *words, const Token *toks) {
-	Parser p = { words, toks, 0 };
+	Parser p = { .words = words, .toks = toks };
 	Node *program = new_node(NODE_PROGRAM, toks);
 	if (program == NULL) return NULL;
+	if (symtab_init(&p.names)) {
+		free_tree(program);
+		return NULL;
+	}
 
 	Node **tail = &program->left;
 	while (peek(&p)->kind != TOK_EOF) {
 		*tail = declaration(&p);
 		if (*tail == NULL) {
 			free_tree(program);
-			return NULL;
+			program = NULL;
+			break;
 		}
 		tail = &(*tail)->next;
 	}
+	forget_names(&p);
 	return program;
 }
 
 /* ---------- printing ---------- */
 
 static void print_type(Type t) {
-	static const char *const names[] = { "void", "char", "unsigned char", "int", "unsigned" };
-	printf("%s", names[t.base]);
+	printf("%s", base_name(t.base));
 	for (int k = 0; k < t.ptr; k++) putchar('*');
 }
 

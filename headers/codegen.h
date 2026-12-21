@@ -5,7 +5,7 @@
 #include "sema.h"
 
 /* Writes ARM-style assembly for an analyzed program. Memory is addressed in
- * 32-bit words, so every int, char and pointer takes one address. */
+ * bytes; registers hold 32 bits, so long long and double use two of them. */
 int generate(const Node *program, FILE *out);
 
 #endif

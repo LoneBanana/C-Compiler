@@ -1,21 +1,25 @@
 /* Assembly -> Verilog.
  *
  * Each instruction becomes one branch of a case statement and takes one clock.
- * Registers become `reg`s and memory becomes an array of 32-bit words.
+ * Registers become `reg`s. Memory is addressed in bytes and built from 32-bit
+ * words, lowest byte first. Work on long long, float and double is done by the
+ * units in units.c.
  */
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include "asm2v.h"
+#include "units.h"
 
 #define NAME_LEN 128
 
 typedef enum {
 	I_MOV, I_MVN, I_ADD, I_SUB, I_RSB, I_MUL, I_SDIV, I_UDIV,
 	I_AND, I_ORR, I_EOR, I_LSL, I_LSR, I_ASR, I_SXTB, I_UXTB,
-	I_CMP, I_LDR, I_STR, I_PUSH, I_POP, I_B, I_BL, I_BX,
-	I_IN, I_OUT, I_HALT, I_NOP
+	I_SXTH, I_UXTH, I_CMP, I_LDR, I_LDRB, I_LDRSB, I_LDRH, I_LDRSH,
+	I_STR, I_STRB, I_STRH, I_PUSH, I_POP, I_B, I_BL, I_BX,
+	I_IN, I_OUT, I_HALT, I_NOP, I_UNIT
 } Opcode;
 
 typedef struct {
@@ -35,16 +39,19 @@ typedef struct {
 	long value;                 /* instruction index, or memory address */
 } Label;
 
+/* A word of .data holding a label's address, filled in once all are known. */
 typedef struct {
-	long value;
-	char label[NAME_LEN];       /* if not empty, use this label's value */
+	long offset;                /* where in the data */
+	char label[NAME_LEN];
 	int line;
-} Word;
+} Fixup;
 
 typedef struct {
 	Instr *code;   int n_code, cap_code;
 	Label *labels; int n_labels, cap_labels;
-	Word *data;    int n_data, cap_data;
+	unsigned char *data; int n_data, cap_data;    /* bytes */
+	Fixup *fixups; int n_fixups, cap_fixups;
+	bool used[MAX_UNITS];       /* which hardware units the program needs */
 	bool in_data;
 	int line;
 } Asm;
@@ -60,6 +67,7 @@ static const struct { const char *name, *verilog; } conds[] = {
 	{"hs", "flag_c"},
 	{"hi", "(flag_c && !flag_z)"},
 	{"ls", "(!flag_c || flag_z)"},
+	{"mi", "flag_n"},
 };
 
 static const char *const reg_names[] = {
@@ -138,38 +146,60 @@ static int add_label(Asm *a, const char *name) {
 	Label *l = &a->labels[a->n_labels++];
 	strcpy(l->name, name);
 	l->is_data = a->in_data;
-	l->value = a->in_data ? a->n_data + 1 : a->n_code; /* address 0 is null */
+	l->value = a->in_data ? a->n_data + 4 : a->n_code; /* address 0 is null */
 	return 0;
 }
 
-static void add_word(Asm *a, long value, const char *label) {
+static void add_byte(Asm *a, unsigned value) {
 	a->data = grow(a->data, a->n_data, &a->cap_data, sizeof *a->data);
-	Word *w = &a->data[a->n_data++];
-	w->value = value;
-	w->line = a->line;
-	snprintf(w->label, NAME_LEN, "%s", label);
+	a->data[a->n_data++] = (unsigned char) value;
+}
+
+/* Adds a value of `size` bytes, lowest first. */
+static void add_value(Asm *a, long value, int size) {
+	for (int k = 0; k < size; k++) add_byte(a, (unsigned) ((unsigned long) value >> (8 * k)) & 0xff);
+}
+
+static void pad_to(Asm *a, long multiple) {
+	while (a->n_data % multiple) add_byte(a, 0);
 }
 
 static int directive(Asm *a, const char *name, char *rest) {
 	if (!strcmp(name, ".data")) { a->in_data = true; return 0; }
 	if (!strcmp(name, ".text")) { a->in_data = false; return 0; }
-	if (!strcmp(name, ".global") || !strcmp(name, ".globl") || !strcmp(name, ".align")) return 0;
+	if (!strcmp(name, ".global") || !strcmp(name, ".globl")) return 0;
 
-	if (!a->in_data) return fail(a, "directive belongs in .data", name);
 	long v;
-	if (!strcmp(name, ".space")) {
-		if (parse_number(rest, &v) || v < 0 || v > 1 << 20) return fail(a, "bad size", rest);
-		while (v-- > 0) add_word(a, 0, "");
+	if (!strcmp(name, ".balign") || !strcmp(name, ".align")) {
+		if (parse_number(rest, &v) || v < 0 || v > 16) return fail(a, "bad alignment", rest);
+		if (a->in_data) pad_to(a, !strcmp(name, ".align") ? 1L << v : v ? v : 1);
 		return 0;
 	}
-	if (!strcmp(name, ".word")) {
+	if (!a->in_data) return fail(a, "directive belongs in .data", name);
+	if (!strcmp(name, ".space")) {
+		if (parse_number(rest, &v) || v < 0 || v > 1 << 22) return fail(a, "bad size", rest);
+		while (v-- > 0) add_byte(a, 0);
+		return 0;
+	}
+	int size = !strcmp(name, ".byte") ? 1 : !strcmp(name, ".short") ? 2 : !strcmp(name, ".word") ? 4 : 0;
+	if (size) {
 		while (*rest) {
 			char *comma = strchr(rest, ',');
 			if (comma) *comma = 0;
 			char *item = trim(rest);
-			if (!parse_number(item, &v)) add_word(a, v, "");
-			else if (*item) add_word(a, 0, item);
-			else return fail(a, "empty value in", name);
+			if (!parse_number(item, &v)) {
+				add_value(a, v, size);
+			} else if (*item && size == 4) {
+				if (strlen(item) >= NAME_LEN) return fail(a, "label too long", item);
+				a->fixups = grow(a->fixups, a->n_fixups, &a->cap_fixups, sizeof *a->fixups);
+				Fixup *f = &a->fixups[a->n_fixups++];
+				f->offset = a->n_data;
+				f->line = a->line;
+				strcpy(f->label, item);
+				add_value(a, 0, 4);
+			} else {
+				return fail(a, "bad value in", name);
+			}
 			rest = comma ? comma + 1 : rest + strlen(rest);
 		}
 		return 0;
@@ -247,12 +277,24 @@ static int instruction(Asm *a, char *mnemonic, char *rest, const char *source) {
 		{"rsb", I_RSB, 3}, {"mul", I_MUL, 3}, {"sdiv", I_SDIV, 3}, {"udiv", I_UDIV, 3},
 		{"and", I_AND, 3}, {"orr", I_ORR, 3}, {"eor", I_EOR, 3}, {"lsl", I_LSL, 3},
 		{"lsr", I_LSR, 3}, {"asr", I_ASR, 3}, {"sxtb", I_SXTB, 2}, {"uxtb", I_UXTB, 2},
+		{"sxth", I_SXTH, 2}, {"uxth", I_UXTH, 2},
 		{"cmp", I_CMP, 2}, {"ldr", I_LDR, 2}, {"str", I_STR, 2},
+		{"ldrb", I_LDRB, 2}, {"ldrsb", I_LDRSB, 2}, {"ldrh", I_LDRH, 2}, {"ldrsh", I_LDRSH, 2},
+		{"strb", I_STRB, 2}, {"strh", I_STRH, 2},
 		{"push", I_PUSH, 1}, {"pop", I_POP, 1}, {"b", I_B, 1}, {"bl", I_BL, 1},
 		{"bx", I_BX, 1}, {"in", I_IN, 1}, {"out", I_OUT, 1}, {"halt", I_HALT, 0},
 		{"nop", I_NOP, 0},
 	};
 	if (a->in_data) return fail(a, "instruction in .data section", mnemonic);
+
+	if (strchr(mnemonic, '.')) { /* a hardware unit, such as add.f32 */
+		int unit = unit_find(mnemonic);
+		if (unit < 0) return fail(a, "unknown instruction", mnemonic);
+		if (*rest) return fail(a, "takes no operands:", mnemonic);
+		add_instr(a, I_UNIT, source)->rd = unit;
+		a->used[unit] = true;
+		return 0;
+	}
 
 	int k = -1, cond = -1;
 	for (int i = 0; i < (int) (sizeof table / sizeof *table); i++) {
@@ -305,12 +347,13 @@ static int instruction(Asm *a, char *mnemonic, char *rest, const char *source) {
 			return 0;
 		}
 		return memory_operand(a, parts[1], in);
-	case I_STR:
+	case I_LDRB: case I_LDRSB: case I_LDRH: case I_LDRSH:
+	case I_STR: case I_STRB: case I_STRH:
 		return memory_operand(a, parts[1], in);
 	case I_MOV: case I_MVN: case I_CMP:
 		if (op == I_CMP) in->rn = in->rd;
 		return operand(a, parts[1], in);
-	case I_SXTB: case I_UXTB:
+	case I_SXTB: case I_UXTB: case I_SXTH: case I_UXTH:
 		in->rm = parse_reg(parts[1]);
 		return in->rm < 0 ? fail(a, "expected a register, got", parts[1]) : 0;
 	default:
@@ -373,14 +416,13 @@ static int resolve(Asm *a) {
 		if (l == NULL) return fail(a, "undefined label", in->label);
 		in->imm = l->value;
 	}
-	for (int i = 0; i < a->n_data; i++) {
-		Word *w = &a->data[i];
-		if (!w->label[0]) continue;
-		a->line = w->line;
-		const Label *l = find_label(a, w->label, true);
-		if (l == NULL) l = find_label(a, w->label, false);
-		if (l == NULL) return fail(a, "undefined label", w->label);
-		w->value = l->value;
+	for (int i = 0; i < a->n_fixups; i++) {
+		Fixup *f = &a->fixups[i];
+		a->line = f->line;
+		const Label *l = find_label(a, f->label, true);
+		if (l == NULL) l = find_label(a, f->label, false);
+		if (l == NULL) return fail(a, "undefined label", f->label);
+		for (int k = 0; k < 4; k++) a->data[f->offset + k] = (unsigned char) ((unsigned long) l->value >> (8 * k));
 	}
 	return 0;
 }
@@ -400,14 +442,39 @@ static void binary(FILE *out, const Instr *in, const char *op) {
 	fputs("; ", out);
 }
 
+/* The byte address an instruction uses: "r0" or "(r11 + 32'd8)". */
 static void address_of(FILE *out, const Instr *in) {
-	fprintf(out, "mem[%s", reg_names[in->rn]);
-	if (in->imm) fprintf(out, " + 32'd%lu", u32(in->imm));
-	fputc(']', out);
+	if (in->imm) fprintf(out, "(%s + 32'd%lu)", reg_names[in->rn], u32(in->imm));
+	else fputs(reg_names[in->rn], out);
+}
+
+/* The memory word holding that byte address. */
+static void word_at(FILE *out, const Instr *in) {
+	fputs("mem[", out);
+	address_of(out, in);
+	fputs(" >> 2]", out);
+}
+
+/* ldrb and friends: pick bytes out of the word. */
+static void load_part(FILE *out, const Instr *in, const char *how) {
+	fprintf(out, "%s <= %s(", reg_names[in->rd], how);
+	word_at(out, in);
+	fputs(", ", out);
+	address_of(out, in);
+	fputs("); ", out);
+}
+
+/* strb and strh: change only some bytes of the word. */
+static void store_part(FILE *out, const Instr *in, int bytes) {
+	word_at(out, in);
+	fputs("[8 * (", out);
+	address_of(out, in);
+	fprintf(out, " & 32'd%d) +: %d] <= %s[%d:0]; ", bytes == 1 ? 3 : 2, 8 * bytes,
+	        reg_names[in->rd], 8 * bytes - 1);
 }
 
 static void write_state(FILE *out, const Instr *in, int index) {
-	const char *rd = reg_names[in->rd];
+	const char *rd = in->op == I_UNIT ? "" : reg_names[in->rd];
 	int next = index + 1;
 
 	fprintf(out, "            %d: begin // %s\n                ", index, in->source);
@@ -455,20 +522,37 @@ static void write_state(FILE *out, const Instr *in, int index) {
 		second(out, in);
 		fputs("); ", out);
 		break;
+	case I_SXTH:
+		fprintf(out, "%s <= {{16{%s[15]}}, %s[15:0]}; ", rd, reg_names[in->rm], reg_names[in->rm]);
+		break;
+	case I_UXTH:
+		fprintf(out, "%s <= {16'd0, %s[15:0]}; ", rd, reg_names[in->rm]);
+		break;
 	case I_LDR:
 		fprintf(out, "%s <= ", rd);
-		address_of(out, in);
+		word_at(out, in);
 		fputs("; ", out);
 		break;
+	case I_LDRB:  load_part(out, in, "ubyte"); break;
+	case I_LDRSB: load_part(out, in, "sbyte"); break;
+	case I_LDRH:  load_part(out, in, "uhalf"); break;
+	case I_LDRSH: load_part(out, in, "shalf"); break;
 	case I_STR:
-		address_of(out, in);
+		word_at(out, in);
 		fprintf(out, " <= %s; ", rd);
 		break;
+	case I_STRB: store_part(out, in, 1); break;
+	case I_STRH: store_part(out, in, 2); break;
 	case I_PUSH:
-		fprintf(out, "mem[sp - 32'd1] <= %s; sp <= sp - 32'd1; ", rd);
+		fprintf(out, "mem[(sp - 32'd4) >> 2] <= %s; sp <= sp - 32'd4; ", rd);
 		break;
 	case I_POP:
-		fprintf(out, "%s <= mem[sp]; sp <= sp + 32'd1; ", rd);
+		fprintf(out, "%s <= mem[sp >> 2]; sp <= sp + 32'd4; ", rd);
+		break;
+	case I_UNIT:
+		fprintf(out, "%s <= ", unit_result(in->rd));
+		unit_wire(out, in->rd);
+		fputs("; ", out);
 		break;
 	case I_B:
 		if (in->cond >= 0) {
@@ -534,11 +618,36 @@ static void write_module(const Asm *a, FILE *out, long mem_words) {
 	    "        if (b == 0) udiv = 0;\n"
 	    "        else udiv = a / b;\n"
 	    "    endfunction\n\n"
-	    "    initial begin\n"
-	    "        for (i = 0; i < MEM_WORDS; i = i + 1) mem[i] = 32'd0;\n",
+	    "    // parts of a word, picked by the low bits of the byte address\n"
+	    "    function [31:0] ubyte(input [31:0] word, input [31:0] address);\n"
+	    "        ubyte = (word >> {address[1:0], 3'b000}) & 32'h000000ff;\n"
+	    "    endfunction\n"
+	    "    function [31:0] sbyte(input [31:0] word, input [31:0] address);\n"
+	    "        reg [31:0] v;\n"
+	    "        begin\n"
+	    "            v = ubyte(word, address);\n"
+	    "            sbyte = {{24{v[7]}}, v[7:0]};\n"
+	    "        end\n"
+	    "    endfunction\n"
+	    "    function [31:0] uhalf(input [31:0] word, input [31:0] address);\n"
+	    "        uhalf = (word >> {address[1], 4'b0000}) & 32'h0000ffff;\n"
+	    "    endfunction\n"
+	    "    function [31:0] shalf(input [31:0] word, input [31:0] address);\n"
+	    "        reg [31:0] v;\n"
+	    "        begin\n"
+	    "            v = uhalf(word, address);\n"
+	    "            shalf = {{16{v[15]}}, v[15:0]};\n"
+	    "        end\n"
+	    "    endfunction\n\n",
 	    mem_words);
-	for (int i = 0; i < a->n_data; i++) {
-		if (u32(a->data[i].value)) fprintf(out, "        mem[%d] = 32'd%lu;\n", i + 1, u32(a->data[i].value));
+	write_units(out, a->used);
+	fputs("    initial begin\n"
+	      "        for (i = 0; i < MEM_WORDS; i = i + 1) mem[i] = 32'd0;\n", out);
+	/* the data starts at byte 4, which is word 1 */
+	for (int i = 0; i < a->n_data; i += 4) {
+		unsigned long word = 0;
+		for (int k = 0; k < 4 && i + k < a->n_data; k++) word |= (unsigned long) a->data[i + k] << (8 * k);
+		if (word) fprintf(out, "        mem[%d] = 32'd%lu;\n", i / 4 + 1, word);
 	}
 	fputs(
 	    "    end\n\n"
@@ -548,7 +657,7 @@ static void write_module(const Asm *a, FILE *out, long mem_words) {
 	    "            state <= 0;\n"
 	    "            done <= 1'b0;\n"
 	    "            out_port <= 32'd0;\n"
-	    "            sp <= MEM_WORDS;  // the stack grows down from the top\n"
+	    "            sp <= MEM_WORDS * 4;  // the stack grows down from the top\n"
 	    "            lr <= 32'd0;\n"
 	    "            {flag_n, flag_z, flag_c, flag_v} <= 4'd0;\n"
 	    "        end else if (!done) begin\n"
@@ -572,12 +681,13 @@ int asm_to_verilog(const char *asm_path, FILE *out, long mem_words) {
 	int result = -1;
 	if (read_asm(&a, f) || resolve(&a)) goto done;
 
+	long data_words = (a.n_data + 3L) / 4;
 	if (mem_words == 0) { /* room for the data and a stack */
 		mem_words = 1024;
-		while (mem_words < a.n_data + 512L) mem_words *= 2;
+		while (mem_words < data_words + 512L) mem_words *= 2;
 	}
-	if (mem_words <= a.n_data + 1L) {
-		fprintf(stderr, "error: %ld words of memory cannot hold %d words of data\n", mem_words, a.n_data);
+	if (mem_words <= data_words + 1L) {
+		fprintf(stderr, "error: %ld words of memory cannot hold %ld words of data\n", mem_words, data_words);
 		goto done;
 	}
 	write_module(&a, out, mem_words);
@@ -587,5 +697,6 @@ done:
 	free(a.code);
 	free(a.labels);
 	free(a.data);
+	free(a.fixups);
 	return result;
 }

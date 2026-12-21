@@ -14,6 +14,7 @@ static const char *kind_name(TokenKind k) {
 	switch (k) {
 	case TOK_IDENT: return "IDENT";
 	case TOK_NUM:   return "NUM";
+	case TOK_FNUM:  return "FNUM";
 	case TOK_STR:   return "STR";
 	case TOK_OP:    return "OP";
 	case TOK_PUNCT: return "PUNCT";

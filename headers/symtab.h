@@ -5,22 +5,22 @@
 
 #define MAX_SCOPES 256
 
-typedef enum { SYM_VAR, SYM_FUNC, SYM_BUILTIN } SymbolKind;
+typedef enum { SYM_VAR, SYM_FUNC, SYM_BUILTIN, SYM_TYPE } SymbolKind;
 
 typedef struct Symbol {
 	SymbolKind kind;
 	const char *name;
 	int line;
-	Type type;          /* variable's type, or what a function returns */
+	Type type;          /* a variable or typedef's type, or what a function returns */
 	/* variables */
 	bool global;
-	int offset;         /* locals and parameters: words from the frame pointer */
+	int offset;         /* locals and parameters: bytes from the frame pointer */
 	/* functions */
 	int n_params;
 	Type *params;
 	bool defined;
 	bool called;
-	int frame_words;    /* space its locals need */
+	int frame_bytes;    /* space its locals need */
 	struct Symbol *all; /* every symbol, so they outlive their scope */
 } Symbol;
 

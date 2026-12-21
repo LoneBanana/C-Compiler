@@ -24,13 +24,6 @@ static int error(const Node *n, const char *fmt, ...) {
 
 /* ---------- types ---------- */
 
-static const Type INT_TYPE = { TY_INT, 0, -1 };
-
-static bool is_array(Type t)   { return t.len >= 0; }
-static bool is_pointer(Type t) { return !is_array(t) && t.ptr > 0; }
-static bool is_integer(Type t) { return !is_array(t) && t.ptr == 0 && t.base != TY_VOID; }
-static bool is_scalar(Type t)  { return is_pointer(t) || is_integer(t); }
-
 /* An array used as a value becomes a pointer to its first element. */
 static Type decay(Type t) {
 	if (is_array(t)) {
@@ -46,49 +39,130 @@ static Type pointee(Type t) {
 }
 
 static bool is_zero(const Node *n) {
-	return n->kind == NODE_NUM && n->tok->value == 0;
+	while (n->kind == NODE_CAST) n = n->left;
+	return n->kind == NODE_NUM && n->tok->kind != TOK_FNUM && n->tok->value == 0;
+}
+
+/* Puts a conversion to `to` above the value in *slot, if the bits change. */
+static int convert(Node **slot, Type to) {
+	Node *n = *slot;
+	Type from = decay(n->type);
+	bool needed = (is_arithmetic(from) && is_arithmetic(to) && from.base != to.base)
+	    || (is_pointer(to) && is_integer(from) && type_class(from) == CLASS_INT64);
+	if (!needed) return 0;
+
+	Node *cast = calloc(1, sizeof *cast);
+	if (cast == NULL) return error(n, "out of memory");
+	cast->kind = NODE_CAST;
+	cast->tok = n->tok;
+	cast->type = to;
+	cast->left = n;
+	cast->next = n->next; /* it takes the value's place in any list */
+	n->next = NULL;
+	*slot = cast;
+	return 0;
 }
 
 /* May a value of type src (from node n) be stored in a dst? */
 static bool assignable(Type dst, Type src, const Node *n) {
 	src = decay(src);
-	if (is_integer(dst)) return is_integer(src);
+	if (is_arithmetic(dst)) return is_arithmetic(src);
 	if (!is_pointer(dst)) return false;
 	if (is_zero(n)) return true;
 	if (!is_pointer(src)) return false;
 	if ((dst.base == TY_VOID && dst.ptr == 1) || (src.base == TY_VOID && src.ptr == 1)) return true;
+	/* signed and unsigned versions of a type are still different types */
 	return dst.base == src.base && dst.ptr == src.ptr;
 }
 
-bool const_value(const Node *n, long *out) {
-	long a, b;
+/* ---------- constants ---------- */
+
+/* Cuts v to the size of t and extends it back, as storing and loading would. */
+static long long wrap(Type t, long long v) {
+	int size = type_size(t);
+	bool uns = is_unsigned_type(t);
+	if (size == 1) return uns ? (long long) (unsigned char) v : (long long) (signed char) v;
+	if (size == 2) return uns ? (long long) (unsigned short) v : (long long) (short) v;
+	if (size == 4) return uns ? (long long) (unsigned) v : (long long) (int) v;
+	return v;
+}
+
+/* A float to whole number conversion that stays in range, as ARM's does. */
+static long long truncate_float(Type t, double v) {
+	int bits = type_size(t) == 8 ? 64 : 32;
+	bool uns = is_unsigned_type(t);
+	double limit = uns ? (bits == 64 ? 18446744073709551616.0 : 4294967296.0)
+	                   : (bits == 64 ? 9223372036854775808.0 : 2147483648.0);
+	if (v != v) return 0;
+	if (uns) {
+		if (v <= 0) return 0;
+		return wrap(t, v >= limit ? -1 : (long long) (unsigned long long) v);
+	}
+	if (v >= limit) return wrap(t, (long long) (~0ULL >> (65 - bits)));
+	if (v < -limit) return wrap(t, (long long) (1ULL << (bits - 1)));
+	return wrap(t, (long long) v);
+}
+
+bool const_value(const Node *n, Const *out) {
+	Const a, b;
+	Type t = decay(n->type);
 	switch (n->kind) {
 	case NODE_NUM:
-		*out = n->tok->value;
+		if (is_floating(t)) out->f = t.base == TY_FLOAT ? (float) n->tok->real : n->tok->real;
+		else out->i = wrap(t, n->tok->value);
 		return true;
-	case NODE_CAST:
-		return const_value(n->left, out);
-	case NODE_UNARY:
+	case NODE_CAST: {
 		if (!const_value(n->left, &a)) return false;
-		if (!strcmp(n->tok->text, "-")) *out = (long) (0u - (unsigned) a);
-		else if (!strcmp(n->tok->text, "+")) *out = a;
-		else if (!strcmp(n->tok->text, "~")) *out = (long) ~(unsigned) a;
-		else if (!strcmp(n->tok->text, "!")) *out = !a;
+		Type from = decay(n->left->type);
+		if (is_floating(t) && is_floating(from)) {
+			out->f = t.base == TY_FLOAT ? (float) a.f : a.f;
+		} else if (is_floating(t)) { /* convert in one step, to round only once */
+			bool uns = is_unsigned_type(from);
+			if (t.base == TY_FLOAT) out->f = uns ? (float) (unsigned long long) a.i : (float) a.i;
+			else out->f = uns ? (double) (unsigned long long) a.i : (double) a.i;
+		} else if (is_floating(from)) {
+			out->i = truncate_float(t, a.f);
+		} else {
+			out->i = wrap(t, a.i);
+		}
+		return true;
+	}
+	case NODE_UNARY: {
+		if (!const_value(n->left, &a)) return false;
+		const char *op = n->tok->text;
+		if (!strcmp(op, "!")) out->i = is_floating(decay(n->left->type)) ? a.f == 0 : a.i == 0;
+		else if (!strcmp(op, "+")) *out = a;
+		else if (!strcmp(op, "-") && is_floating(t)) out->f = -a.f;
+		else if (!strcmp(op, "-")) out->i = wrap(t, (long long) (0ULL - (unsigned long long) a.i));
+		else if (!strcmp(op, "~")) out->i = wrap(t, ~a.i);
 		else return false;
 		return true;
+	}
 	case NODE_BINARY: {
-		if (!const_value(n->left, &a) || !const_value(n->right, &b)) return false;
-		unsigned x = (unsigned) a, y = (unsigned) b;
+		Type in = n->operand;
+		if (!is_arithmetic(in) || !const_value(n->left, &a) || !const_value(n->right, &b)) return false;
 		const char *op = n->tok->text;
-		if (!strcmp(op, "+")) *out = x + y;
-		else if (!strcmp(op, "-")) *out = x - y;
-		else if (!strcmp(op, "*")) *out = x * y;
-		else if (!strcmp(op, "<<")) *out = x << (y & 31);
-		else if (!strcmp(op, "|")) *out = x | y;
-		else if (!strcmp(op, "&")) *out = x & y;
-		else if (!strcmp(op, "^")) *out = x ^ y;
-		else if (!strcmp(op, "/") && y != 0 && x != 0x80000000u) *out = (int) x / (int) y;
+		if (is_floating(in)) {
+			if (!strcmp(op, "+")) out->f = a.f + b.f;
+			else if (!strcmp(op, "-")) out->f = a.f - b.f;
+			else if (!strcmp(op, "*")) out->f = a.f * b.f;
+			else if (!strcmp(op, "/")) out->f = a.f / b.f;
+			else return false;
+			if (in.base == TY_FLOAT) out->f = (float) out->f;
+			return true;
+		}
+		unsigned long long x = a.i, y = b.i;
+		bool uns = is_unsigned_type(in);
+		if (!strcmp(op, "+")) out->i = x + y;
+		else if (!strcmp(op, "-")) out->i = x - y;
+		else if (!strcmp(op, "*")) out->i = x * y;
+		else if (!strcmp(op, "<<")) out->i = x << (y & 63);
+		else if (!strcmp(op, "|")) out->i = x | y;
+		else if (!strcmp(op, "&")) out->i = x & y;
+		else if (!strcmp(op, "^")) out->i = x ^ y;
+		else if (!strcmp(op, "/") && y != 0 && x != 1ULL << 63) out->i = uns ? (long long) (x / y) : a.i / b.i;
 		else return false;
+		out->i = wrap(t, out->i);
 		return true;
 	}
 	default:
@@ -145,41 +219,66 @@ static bool is_lvalue(const Node *n) {
 	return n->kind == NODE_UNARY && !strcmp(n->tok->text, "*");
 }
 
-/* Type of `a op b`, or an error. Shared by binary and compound assignment. */
-static int binary_type(const Node *n, const char *op, const Node *a, const Node *b, Type *out) {
+/* Checks `a op b`: *operand is the type the work is done in, *result what comes
+ * out. Shared by binary operators and compound assignment. */
+static int binary_type(const Node *n, const char *op, const Node *a, const Node *b,
+                       Type *operand, Type *result) {
 	Type x = decay(a->type), y = decay(b->type);
 
 	if (!is_scalar(x) || !is_scalar(y)) return error(n, "'%s' needs values on both sides", op);
 
 	if (!strcmp(op, "&&") || !strcmp(op, "||")) {
-		*out = INT_TYPE;
+		*operand = *result = basic(TY_INT);
 		return 0;
 	}
 	bool compare = !strcmp(op, "==") || !strcmp(op, "!=") || !strcmp(op, "<")
 	            || !strcmp(op, ">") || !strcmp(op, "<=") || !strcmp(op, ">=");
-	if (compare) {
-		if (is_pointer(x) != is_pointer(y) && !is_zero(a) && !is_zero(b)) {
-			return error(n, "comparison between a pointer and an integer");
-		}
-		*out = INT_TYPE;
-		return 0;
-	}
+	bool shift = !strcmp(op, "<<") || !strcmp(op, ">>");
+	bool whole_only = shift || !strcmp(op, "%") || !strcmp(op, "&") || !strcmp(op, "|") || !strcmp(op, "^");
+
 	if (is_pointer(x) || is_pointer(y)) {
-		if (!strcmp(op, "+") && is_pointer(x) != is_pointer(y)) {
-			*out = is_pointer(x) ? x : y;
+		if (compare) {
+			if (is_pointer(x) != is_pointer(y) && !is_zero(a) && !is_zero(b)) {
+				return error(n, "comparison between a pointer and a number");
+			}
+			*operand = is_pointer(x) ? x : y;
+			*result = basic(TY_INT);
 			return 0;
 		}
-		if (!strcmp(op, "-") && is_pointer(x)) {
-			*out = is_pointer(y) ? INT_TYPE : x;
+		Type p = is_pointer(x) ? x : y;
+		if (p.ptr == 1 && p.base == TY_VOID) return error(n, "cannot do arithmetic on a void pointer");
+		*operand = p;
+		if (!strcmp(op, "+") && is_pointer(x) != is_pointer(y) && is_integer(is_pointer(x) ? y : x)) {
+			*result = p;
+			return 0;
+		}
+		if (!strcmp(op, "-") && is_pointer(x) && (is_integer(y) || is_pointer(y))) {
+			*result = is_pointer(y) ? basic(TY_INT) : p;
 			return 0;
 		}
 		return error(n, "'%s' cannot be used with a pointer", op);
 	}
 
-	*out = INT_TYPE;
-	bool shift = !strcmp(op, "<<") || !strcmp(op, ">>");
-	if (x.base == TY_UINT || (!shift && y.base == TY_UINT)) out->base = TY_UINT;
+	if (whole_only && (!is_integer(x) || !is_integer(y))) {
+		return error(n, "'%s' needs whole numbers, not float or double", op);
+	}
+	/* a shift takes its type from the left side only */
+	*operand = shift ? promoted(x) : common_type(x, y);
+	*result = compare ? basic(TY_INT) : *operand;
 	return 0;
+}
+
+/* Converts the operands of an operator checked by binary_type. */
+static int convert_operands(const char *op, Node **a, Node **b, Type operand) {
+	bool shift = !strcmp(op, "<<") || !strcmp(op, ">>");
+	if (!strcmp(op, "&&") || !strcmp(op, "||")) return 0;
+	if (is_pointer(operand)) {
+		/* the number that moves a pointer is an int */
+		if (a != NULL && is_integer(decay((*a)->type)) && convert(a, basic(TY_INT))) return -1;
+		return is_integer(decay((*b)->type)) ? convert(b, basic(TY_INT)) : 0;
+	}
+	if (a != NULL && convert(a, operand)) return -1;
+	return convert(b, shift ? basic(TY_INT) : operand);
 }
 
 static int call(Sema *s, Node *n) {
@@ -189,10 +288,13 @@ static int call(Sema *s, Node *n) {
 	if (f->kind == SYM_VAR) return error(n, "'%s' is not a function", name);
 
 	int i = 0;
-	for (Node *a = n->left; a != NULL; a = a->next, i++) {
-		if (expr(s, a)) return -1;
-		if (i < f->n_params && !assignable(f->params[i], a->type, a)) {
-			return error(a, "argument %d of '%s' has the wrong type", i + 1, name);
+	for (Node **a = &n->left; *a != NULL; a = &(*a)->next, i++) {
+		if (expr(s, *a)) return -1;
+		if (i < f->n_params) {
+			if (!assignable(f->params[i], (*a)->type, *a)) {
+				return error(*a, "argument %d of '%s' has the wrong type", i + 1, name);
+			}
+			if (convert(a, f->params[i])) return -1;
 		}
 	}
 	if (i != f->n_params) return error(n, "'%s' takes %d argument(s), got %d", name, f->n_params, i);
@@ -203,14 +305,31 @@ static int call(Sema *s, Node *n) {
 	return 0;
 }
 
+/* The type of a whole number as written: the first that holds it, as C says. */
+static BaseType literal_type(const Token *t) {
+	unsigned long long v = (unsigned long long) t->value;
+	bool decimal = t->text[0] != '0';
+	bool u = strpbrk(t->text, "uU") != NULL;
+	int longs = 0;
+	for (const char *c = t->text; *c; c++) longs += *c == 'l' || *c == 'L';
+
+	bool fits32 = v <= 0xffffffffULL;
+	if (u) return !fits32 || longs == 2 ? TY_ULLONG : longs ? TY_ULONG : TY_UINT;
+	if (longs < 2 && v <= 0x7fffffffULL) return longs ? TY_LONG : TY_INT;
+	if (longs < 2 && fits32 && !decimal) return longs ? TY_ULONG : TY_UINT;
+	return v <= 0x7fffffffffffffffULL ? TY_LLONG : TY_ULLONG;
+}
+
 static int expr(Sema *s, Node *n) {
 	switch (n->kind) {
-	case NODE_NUM: {
-		bool is_unsigned = n->tok->kind == TOK_NUM
-		    && (strpbrk(n->tok->text, "uU") || (unsigned long) n->tok->value > 0x7fffffffUL);
-		n->type = (Type) { is_unsigned ? TY_UINT : TY_INT, 0, -1 };
+	case NODE_NUM:
+		if (n->tok->kind == TOK_FNUM) {
+			char last = n->tok->text[strlen(n->tok->text) - 1];
+			n->type = basic(last == 'f' || last == 'F' ? TY_FLOAT : TY_DOUBLE);
+		} else {
+			n->type = basic(n->tok->kind == TOK_CHAR ? TY_INT : literal_type(n->tok));
+		}
 		return 0;
-	}
 	case NODE_STR:
 		n->type = (Type) { TY_CHAR, 1, -1 };
 		return 0;
@@ -228,10 +347,10 @@ static int expr(Sema *s, Node *n) {
 		if (expr(s, n->left) || expr(s, n->right)) return -1;
 		Type base = decay(n->left->type);
 		if (!is_pointer(base)) return error(n, "only arrays and pointers can be indexed");
-		if (!is_integer(n->right->type)) return error(n, "an index must be an integer");
+		if (!is_integer(n->right->type)) return error(n, "an index must be a whole number");
 		n->type = pointee(base);
-		if (n->type.base == TY_VOID && n->type.ptr == 0) return error(n, "cannot index a void pointer");
-		return 0;
+		if (is_void(n->type)) return error(n, "cannot index a void pointer");
+		return convert(&n->right, basic(TY_INT));
 	}
 	case NODE_UNARY: {
 		const char *op = n->tok->text;
@@ -244,61 +363,74 @@ static int expr(Sema *s, Node *n) {
 		} else if (!strcmp(op, "*")) {
 			if (!is_pointer(t)) return error(n, "'*' needs a pointer");
 			n->type = pointee(t);
-			if (n->type.base == TY_VOID && n->type.ptr == 0) return error(n, "cannot dereference a void pointer");
+			if (is_void(n->type)) return error(n, "cannot dereference a void pointer");
 		} else if (!strcmp(op, "++") || !strcmp(op, "--")) {
-			if (!is_lvalue(n->left)) return error(n, "'%s' needs a variable or element", op);
+			if (!is_lvalue(n->left) || !is_scalar(t)) return error(n, "'%s' needs a variable or element", op);
+			if (is_pointer(t) && t.ptr == 1 && t.base == TY_VOID) return error(n, "cannot do arithmetic on a void pointer");
 			n->type = t;
+			n->operand = is_pointer(t) ? t : promoted(t);
 		} else if (!strcmp(op, "!")) {
 			if (!is_scalar(t)) return error(n, "'!' needs a value");
-			n->type = INT_TYPE;
+			n->type = basic(TY_INT);
 		} else {
-			if (!is_integer(t)) return error(n, "unary '%s' needs an integer", op);
-			n->type = (Type) { t.base == TY_UINT ? TY_UINT : TY_INT, 0, -1 };
+			if (!strcmp(op, "~") && !is_integer(t)) return error(n, "'~' needs a whole number");
+			if (!is_arithmetic(t)) return error(n, "unary '%s' needs a number", op);
+			n->type = n->operand = promoted(t);
+			return convert(&n->left, n->type);
 		}
 		return 0;
 	}
-	case NODE_POSTFIX:
+	case NODE_POSTFIX: {
 		if (expr(s, n->left)) return -1;
-		if (!is_lvalue(n->left)) return error(n, "'%s' needs a variable or element", n->tok->text);
-		n->type = n->left->type;
+		Type t = n->left->type;
+		if (!is_lvalue(n->left) || !is_scalar(t)) return error(n, "'%s' needs a variable or element", n->tok->text);
+		if (is_pointer(t) && t.ptr == 1 && t.base == TY_VOID) return error(n, "cannot do arithmetic on a void pointer");
+		n->type = t;
+		n->operand = is_pointer(t) ? t : promoted(t);
 		return 0;
-	case NODE_CAST:
+	}
+	case NODE_CAST: {
 		if (expr(s, n->left)) return -1;
-		if (!(n->type.base == TY_VOID && n->type.ptr == 0)) {
-			if (!is_scalar(decay(n->left->type))) return error(n, "cannot cast a void value");
+		if (is_void(n->type)) return 0;
+		Type from = decay(n->left->type);
+		if (!is_scalar(from)) return error(n, "cannot cast a void value");
+		if ((is_pointer(from) && is_floating(n->type)) || (is_floating(from) && is_pointer(n->type))) {
+			return error(n, "cannot cast between a pointer and a floating-point number");
 		}
 		return 0;
+	}
 	case NODE_BINARY:
 		if (expr(s, n->left) || expr(s, n->right)) return -1;
-		return binary_type(n, n->tok->text, n->left, n->right, &n->type);
+		if (binary_type(n, n->tok->text, n->left, n->right, &n->operand, &n->type)) return -1;
+		return convert_operands(n->tok->text, &n->left, &n->right, n->operand);
 	case NODE_ASSIGN: {
 		if (expr(s, n->left) || expr(s, n->right)) return -1;
 		if (!is_lvalue(n->left)) return error(n, "left side of '%s' must be a variable or element", n->tok->text);
 		n->type = n->left->type;
 		if (!strcmp(n->tok->text, "=")) {
 			if (!assignable(n->type, n->right->type, n->right)) return error(n, "incompatible types in assignment");
-			return 0;
+			n->operand = n->type;
+			return convert(&n->right, n->type);
 		}
 		char op[3] = {0}; /* "+=" -> "+" */
 		memcpy(op, n->tok->text, strlen(n->tok->text) - 1);
 		Type result;
-		if (binary_type(n, op, n->left, n->right, &result)) return -1;
+		if (binary_type(n, op, n->left, n->right, &n->operand, &result)) return -1;
 		if (is_pointer(result) != is_pointer(n->type)) return error(n, "incompatible types in '%s'", n->tok->text);
-		return 0;
+		/* the left side is converted by the code generator, after loading it */
+		return convert_operands(op, NULL, &n->right, n->operand);
 	}
 	case NODE_COND: {
 		if (expr(s, n->left) || expr(s, n->right) || expr(s, n->extra)) return -1;
 		if (!is_scalar(decay(n->left->type))) return error(n, "condition has no value");
 		Type a = decay(n->right->type), b = decay(n->extra->type);
-		if (is_integer(a) && is_integer(b)) {
-			n->type = (Type) { a.base == TY_UINT || b.base == TY_UINT ? TY_UINT : TY_INT, 0, -1 };
-		} else if (is_pointer(a) && assignable(a, b, n->extra)) {
-			n->type = a;
-		} else if (is_pointer(b) && assignable(b, a, n->right)) {
-			n->type = b;
-		} else {
-			return error(n, "the two sides of '?:' have different types");
+		if (is_arithmetic(a) && is_arithmetic(b)) {
+			n->type = common_type(a, b);
+			return convert(&n->right, n->type) || convert(&n->extra, n->type) ? -1 : 0;
 		}
+		if (is_pointer(a) && assignable(a, b, n->extra)) n->type = a;
+		else if (is_pointer(b) && assignable(b, a, n->right)) n->type = b;
+		else return error(n, "the two sides of '?:' have different types");
 		return 0;
 	}
 	default:
@@ -317,6 +449,7 @@ static int value(Sema *s, Node *n) {
 static int variable(Sema *s, Node *n) {
 	Type type = n->type;
 	Node *init = n->left;
+	if (type_size(type) > 1 << 20) return error(n, "'%s' is too large", n->tok->text);
 	bool from_string = init && init->kind == NODE_STR && is_array(type)
 	    && type.ptr == 0 && (type.base == TY_CHAR || type.base == TY_UCHAR);
 
@@ -337,27 +470,29 @@ static int variable(Sema *s, Node *n) {
 	if (declare_variable(s, n, type)) return -1;
 
 	if (!n->sym->global) {
-		int words = is_array(type) ? type.len : 1;
-		s->func->frame_words += words;
-		n->sym->offset = -s->func->frame_words;
+		s->func->frame_bytes += (type_size(type) + 3) & ~3; /* keep words aligned */
+		n->sym->offset = -s->func->frame_bytes;
 	}
 	if (init == NULL || from_string) return 0;
 
 	if (is_array(type)) {
 		Type element = type;
 		element.len = -1;
-		for (Node *v = init->left; v != NULL; v = v->next) {
-			if (value(s, v)) return -1;
-			if (!assignable(element, v->type, v)) return error(v, "wrong type in initializer");
-			long ignored;
-			if (n->sym->global && !const_value(v, &ignored)) return error(v, "a global initializer must be constant");
+		for (Node **v = &init->left; *v != NULL; v = &(*v)->next) {
+			if (value(s, *v)) return -1;
+			if (!assignable(element, (*v)->type, *v)) return error(*v, "wrong type in initializer");
+			if (convert(v, element)) return -1;
+			Const ignored;
+			if (n->sym->global && !const_value(*v, &ignored)) return error(*v, "a global initializer must be constant");
 		}
 		return 0;
 	}
 	if (init->kind == NODE_INIT_LIST) return error(n, "'%s' is not an array", n->tok->text);
 	if (value(s, init)) return -1;
 	if (!assignable(type, init->type, init)) return error(n, "wrong type in initializer of '%s'", n->tok->text);
-	long ignored;
+	if (convert(&n->left, type)) return -1;
+	init = n->left;
+	Const ignored;
 	if (n->sym->global && init->kind != NODE_STR && !const_value(init, &ignored)) {
 		return error(n, "a global initializer must be constant");
 	}
@@ -427,14 +562,14 @@ static int statement(Sema *s, Node *n) {
 		return 0;
 	case NODE_RETURN: {
 		Type ret = s->func->type;
-		bool is_void = ret.base == TY_VOID && ret.ptr == 0;
+		bool returns_nothing = is_void(ret);
 		if (n->left == NULL) {
-			return is_void ? 0 : error(n, "'%s' must return a value", s->func->name);
+			return returns_nothing ? 0 : error(n, "'%s' must return a value", s->func->name);
 		}
-		if (is_void) return error(n, "void function '%s' cannot return a value", s->func->name);
+		if (returns_nothing) return error(n, "void function '%s' cannot return a value", s->func->name);
 		if (value(s, n->left)) return -1;
 		if (!assignable(ret, n->left->type, n->left)) return error(n, "wrong return type");
-		return 0;
+		return convert(&n->left, ret);
 	}
 	default:
 		return error(n, "unexpected statement");
@@ -480,6 +615,7 @@ static int function(Sema *s, Node *n) {
 	if (enter_scope(&s->table)) return -1;
 	int result = -1;
 	int i = 0;
+	int offset = 8; /* above the saved frame pointer and lr */
 	for (Node *a = n->left; a != NULL; a = a->next, i++) {
 		if (a->tok == NULL) {
 			error(n, "parameter %d of '%s' needs a name", i + 1, name);
@@ -487,7 +623,8 @@ static int function(Sema *s, Node *n) {
 		}
 		if (declare_variable(s, a, a->type)) goto out;
 		a->sym->global = false;
-		a->sym->offset = 2 + i; /* above the saved frame pointer and lr */
+		a->sym->offset = offset;
+		offset += (type_size(a->type) + 3) & ~3;
 	}
 	result = statements(s, n->right->left);
 out:
@@ -505,7 +642,7 @@ static int declare_builtin(Sema *s, const char *name, Type returns, int n_params
 	f->n_params = n_params;
 	f->params = calloc(1, sizeof *f->params);
 	if (f->params == NULL) return -1;
-	f->params[0] = INT_TYPE;
+	f->params[0] = basic(TY_INT);
 	return 0;
 }
 
@@ -514,8 +651,8 @@ int analyze(Node *program, Symbol **symbols) {
 	int result = -1;
 	*symbols = NULL;
 	if (symtab_init(&s.table)) return -1;
-	if (declare_builtin(&s, "__in", INT_TYPE, 0)) goto out;
-	if (declare_builtin(&s, "__out", (Type) { TY_VOID, 0, -1 }, 1)) goto out;
+	if (declare_builtin(&s, "__in", basic(TY_INT), 0)) goto out;
+	if (declare_builtin(&s, "__out", basic(TY_VOID), 1)) goto out;
 
 	for (Node *d = program->left; d != NULL; d = d->next) {
 		if (d->kind == NODE_FUNC) {

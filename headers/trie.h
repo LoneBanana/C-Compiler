@@ -27,7 +27,10 @@ typedef enum {
 	PART_STMT,         /* a statement used as a body, so not a bare declaration */
 	PART_STMTS,        /* statements and declarations up to the closing } */
 	PART_INIT,         /* the first clause of a for loop, with its ; */
-	PART_OPTIONAL      /* the parts in `inner`, which may be left out */
+	PART_TYPE,         /* a type, which is kept in the node */
+	PART_NEWTYPE,      /* '*'s, a name and [size]: a new name for that type */
+	PART_OPTIONAL,     /* the parts in `inner`, which may be left out */
+	PART_REPEAT        /* the parts in `inner`, any number of times */
 } PartKind;
 
 /* Which child of the tree node a part becomes. */
@@ -38,7 +41,7 @@ typedef struct Part {
 	PartKind kind;
 	Slot slot;
 	char *word;            /* PART_WORD */
-	struct Part *inner;    /* PART_OPTIONAL */
+	struct Part *inner;    /* PART_OPTIONAL, PART_REPEAT */
 	struct Part *next;
 } Part;
 

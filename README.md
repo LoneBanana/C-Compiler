@@ -19,9 +19,11 @@ A small C to FPGA compiler:
 | `src/parse_utils.c` | the grammar tables, the parser that walks them, the expression stacks |
 | `src/trie.c` | trie of keywords and operators; each word ends at its `RuleNode` |
 | `src/symtab.c` | one trie per scope, name to symbol |
-| `src/sema.c` | names, types, stack frame layout |
+| `src/sema.c` | names, types, conversions, stack frame layout |
+| `src/types.c` | the size and rank of each type, and C's conversion rules |
 | `src/codegen.c` | tree to assembly |
 | `src/asm2v.c` | assembly to a Verilog state machine |
+| `src/units.c` | the Verilog for `long long`, `float` and `double` |
 | `verilog/tb.v` | testbench |
 
 ## The grammar
@@ -38,21 +40,52 @@ precedence are in `operator_rules` below it.
 
 ## The C it accepts
 
-`int`, `unsigned`, `char`, `void`, pointers, one-dimensional arrays, strings,
-functions and recursion, `if`, `while`, `do`, `for`, `break`, `continue`,
-`return`, casts and the usual operators. `__in()` reads the input port and
-`__out(x)` writes the output port.
+| Type | Bytes |
+|---|---|
+| `char` | 1 |
+| `short` | 2 |
+| `int`, `long`, `float`, pointers | 4 |
+| `long long`, `double` | 8 |
 
-Not supported: `struct`, `union`, `enum`, `typedef`, `switch`, `sizeof`, `goto`,
-floating point, `long`/`short`, `static`, `const`, multi-dimensional arrays,
-function pointers, the preprocessor and the standard library.
+The sizes are those of 32-bit ARM, so `long` is 4 bytes (on a 64-bit Mac or
+Linux it is 8). Also: `void`, `signed` and `unsigned`, `typedef`,
+one-dimensional arrays, strings, functions and recursion, `if`, `while`, `do`,
+`for`, `break`, `continue`, `return`, casts and the usual operators. `__in()`
+reads the input port and `__out(x)` writes the output port; both are `int`.
+
+Not supported: `struct`, `union`, `enum`, `switch`, `sizeof`, `goto`,
+`long double`, `static`, `const`, multi-dimensional arrays, function pointers,
+the preprocessor and the standard library.
+
+### typedef
+
+"T * x;" declares `x` if `T` names a type and multiplies if it names a variable.
+So the parser keeps its own scoped table of names, using the same tries as
+semantic analysis.
+
+## The hardware
+
+A program gets only what it uses. The first `add.f64` puts one double-precision
+adder in the design; every later one shares it. A program with no floating
+point has no floating-point hardware.
+
+Each unit answers in a single clock. That is simple and simulates correctly,
+but a divider or a `double` multiplier built this way would force a very slow
+clock on a real FPGA. Spreading them over several clocks is still to be done.
+Nothing has been synthesized; it has only been simulated.
 
 ## The assembly
 
-`mov mvn add sub rsb mul sdiv udiv and orr eor lsl lsr asr sxtb uxtb cmp ldr str
-push pop b bl bx`, conditional `b<cond>` and `mov<cond>`, plus `in rd`, `out rs`
-and `halt`. Directives: `.text`, `.data`, `.word`, `.space`.
+`mov mvn add sub rsb mul sdiv udiv and orr eor lsl lsr asr sxtb uxtb sxth uxth
+cmp ldr ldrb ldrsb ldrh ldrsh str strb strh push pop b bl bx`, conditional
+`b<cond>` and `mov<cond>`, plus `in rd`, `out rs` and `halt`. Directives:
+`.text`, `.data`, `.byte`, `.short`, `.word`, `.space`, `.balign`.
 
-It looks like ARM but is not binary compatible: memory is addressed in 32-bit
-words, and `ldr` has only the `[rn, #offset]` form. Stack overflow is not
-detected.
+For 64-bit and floating-point work there are instructions with no operands,
+such as `add.i64`, `mul.f32`, `cmp.f64` and `cvt.f64.i32` (to.from). They read
+`r0` (with `r1` above it if 64 bits wide) and `r2` (with `r3`), and write `r0`
+(with `r1`) or the flags.
+
+It looks like ARM but is not binary compatible. Memory is addressed in bytes,
+lowest byte first; loads and stores have only the `[rn, #offset]` form and
+addresses must be aligned to the size. Stack overflow is not detected.

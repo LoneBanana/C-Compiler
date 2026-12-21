@@ -33,7 +33,8 @@ typedef enum {
 	TOK_OP,
 	TOK_PUNCT,
 	TOK_EOF,
-	TOK_CHAR
+	TOK_CHAR,
+	TOK_FNUM          /* a floating-point number */
 } TokenKind;
 
 typedef struct {
@@ -41,11 +42,18 @@ typedef struct {
 	char *text;
 	int line;
 	long value;   /* TOK_NUM, TOK_CHAR: the value. TOK_STR: the length */
+	double real;  /* TOK_FNUM */
 } Token;
 
 /* ---------- types ---------- */
 
-typedef enum { TY_VOID, TY_CHAR, TY_UCHAR, TY_INT, TY_UINT } BaseType;
+/* Each unsigned type follows its signed twin, and the integers are together. */
+typedef enum {
+	TY_VOID,
+	TY_CHAR, TY_UCHAR, TY_SHORT, TY_USHORT, TY_INT, TY_UINT,
+	TY_LONG, TY_ULONG, TY_LLONG, TY_ULLONG,
+	TY_FLOAT, TY_DOUBLE
+} BaseType;
 
 typedef struct {
 	BaseType base;
@@ -57,7 +65,7 @@ typedef struct {
 
 typedef enum {
 	/* expressions */
-	NODE_NUM,        /* tok: number or character */
+	NODE_NUM,        /* tok: number (whole or floating) or character */
 	NODE_STR,        /* tok: string */
 	NODE_NAME,       /* tok: identifier */
 	NODE_BINARY,     /* tok: operator; left, right */
@@ -65,7 +73,7 @@ typedef enum {
 	NODE_UNARY,      /* tok: ! - ~ + * & ++ --; left */
 	NODE_POSTFIX,    /* tok: ++ --; left */
 	NODE_COND,       /* left ? right : extra */
-	NODE_CAST,       /* type: target; left */
+	NODE_CAST,       /* type: target; left. sema adds one wherever a value converts */
 	NODE_INDEX,      /* left[right] */
 	NODE_CALL,       /* tok: function name; left: first argument */
 	/* statements */
@@ -95,6 +103,7 @@ typedef struct Node {
 	NodeKind kind;
 	const Token *tok;
 	Type type;            /* declarations: declared. expressions: set by sema */
+	Type operand;         /* operators: the type the work is done in */
 	struct Node *left;
 	struct Node *right;
 	struct Node *extra;
