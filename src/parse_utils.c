@@ -304,6 +304,9 @@ static Node *unsupported(const Token *t) {
 static int remember(Parser *p, SymbolKind kind, const char *name, Type type, int line) {
 	Symbol *old = lookup_current(&p->names, name);
 	if (old != NULL) {
+		/* C11: a typedef may be repeated if it names the very same type */
+		if (kind == SYM_TYPE && old->kind == SYM_TYPE && type.base == old->type.base
+		    && type.ptr == old->type.ptr && type.len == old->type.len) return 0;
 		if (kind == SYM_TYPE || old->kind == SYM_TYPE) {
 			fprintf(stderr, "line %d: error: '%s' is already declared on line %d\n", line, name, old->line);
 			return -1;
