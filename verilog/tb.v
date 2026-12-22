@@ -8,6 +8,7 @@ module tb;
     wire [31:0] out_port, result;
     wire        out_valid, done;
     integer     cycles = 0;
+    integer     limit;    // +max=N gives up after N cycles
 
     top dut (.clk(clk), .rst(rst), .in_port(in_port), .out_port(out_port),
              .out_valid(out_valid), .done(done), .result(result));
@@ -16,6 +17,7 @@ module tb;
 
     initial begin
         if (!$value$plusargs("in=%d", in_port)) in_port = 0;
+        if (!$value$plusargs("max=%d", limit)) limit = 10000000;
         repeat (2) @(negedge clk);
         rst = 0;
     end
@@ -27,7 +29,7 @@ module tb;
             $display("done: result %0d after %0d cycles", $signed(result), cycles);
             $finish;
         end
-        if (cycles > 10000000) begin
+        if (cycles > limit) begin
             $display("timeout");
             $finish;
         end

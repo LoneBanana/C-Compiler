@@ -39,3 +39,9 @@ sim: $(TARGET)
 	vvp $(BIN_DIR)/$(NAME).vvp
 
 .PHONY: sim
+
+# Compare every program against the host compiler (see bench/run.py)
+check: $(TARGET)
+	python3 bench/run.py
+
+.PHONY: check

@@ -89,3 +89,22 @@ such as `add.i64`, `mul.f32`, `cmp.f64` and `cvt.f64.i32` (to.from). They read
 It looks like ARM but is not binary compatible. Memory is addressed in bytes,
 lowest byte first; loads and stores have only the `[rn, #offset]` form and
 addresses must be aligned to the size. Stack overflow is not detected.
+
+## Checking correctness
+
+`make check` builds every program in `bench/programs` and `examples` twice, once
+with the host's `gcc` (Apple clang on a Mac) and once through this compiler and
+Icarus, and compares everything printed with `__out` and the value of `main`.
+It reports each program as passed, miscompiled, timed out, crashed, rejected
+(unsupported) or invalid (undefined behaviour, so there is no right answer).
+
+    make check
+    python3 bench/run.py some/folder one.c
+
+The hardware is simulated with Verilator when it is installed (`brew install
+verilator`), which is much faster on large programs, and Icarus otherwise;
+`--simulator icarus` picks it. Both report the same cycle counts.
+
+Programs that use `long` are adjusted on the host side, where it is 8 bytes.
+The programs in `bench/programs` were written for this compiler, so their pass
+rate says nothing about how much of a standard benchmark suite it accepts.
