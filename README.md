@@ -100,6 +100,7 @@ It reports each program as passed, miscompiled, timed out, crashed, rejected
 
     make check
     python3 bench/run.py some/folder one.c
+    python3 bench/polybench.py            # what each PolyBench/C kernel still needs
 
 The hardware is simulated with Verilator when it is installed (`brew install
 verilator`), which is much faster on large programs, and Icarus otherwise;

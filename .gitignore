@@ -3,3 +3,6 @@ bin/
 
 # vim swap files
 *.swp
+
+# downloaded benchmark suites
+bench/suites/
