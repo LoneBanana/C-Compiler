@@ -63,8 +63,8 @@ static int convert(Node **slot, Type to) {
 	return 0;
 }
 
-/* May a value of type src (from node n) be stored in a dst? */
-static bool assignable(Type dst, Type src, const Node *n) {
+/* May a value of type src (from node n) be stored in a dst, with no argument? */
+static bool assignable_exactly(Type dst, Type src, const Node *n) {
 	src = decay(src);
 	if (is_arithmetic(dst)) return is_arithmetic(src);
 	if (!is_pointer(dst)) return false;
@@ -73,6 +73,15 @@ static bool assignable(Type dst, Type src, const Node *n) {
 	if ((dst.base == TY_VOID && dst.ptr == 1) || (src.base == TY_VOID && src.ptr == 1)) return true;
 	/* signed and unsigned versions of a type are still different types */
 	return dst.base == src.base && dst.ptr == src.ptr;
+}
+
+/* Like assignable_exactly, but a pointer of another type is accepted with a
+ * warning, as clang and gcc do. (They are the same bits either way.) */
+static bool assignable(Type dst, Type src, const Node *n) {
+	if (assignable_exactly(dst, src, n)) return true;
+	if (!is_pointer(dst) || !is_pointer(decay(src))) return false;
+	fprintf(stderr, "line %d: warning: converting between different pointer types\n", n->tok->line);
+	return true;
 }
 
 /* ---------- constants ---------- */
@@ -483,8 +492,8 @@ static int expr(Sema *s, Node *n) {
 			n->type = common_type(a, b);
 			return convert(&n->right, n->type) || convert(&n->extra, n->type) ? -1 : 0;
 		}
-		if (is_pointer(a) && assignable(a, b, n->extra)) n->type = a;
-		else if (is_pointer(b) && assignable(b, a, n->right)) n->type = b;
+		if (is_pointer(a) && assignable_exactly(a, b, n->extra)) n->type = a;
+		else if (is_pointer(b) && assignable_exactly(b, a, n->right)) n->type = b;
 		else return error(n, "the two sides of '?:' have different types");
 		return 0;
 	}
