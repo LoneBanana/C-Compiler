@@ -20,4 +20,9 @@ typedef struct {
 
 bool const_value(const Node *n, Const *out);
 
+/* Is n an address known before the program runs? That is &g, &a[3], the name of
+ * a global array, and those plus or minus a constant. If so, it is `offset`
+ * bytes into the global variable *sym. A global pointer may be set to one. */
+bool address_value(const Node *n, const struct Symbol **sym, long long *offset);
+
 #endif

@@ -43,6 +43,7 @@ typedef struct {
 typedef struct {
 	long offset;                /* where in the data */
 	char label[NAME_LEN];
+	long addend;                /* "label+8" */
 	int line;
 } Fixup;
 
@@ -191,11 +192,21 @@ static int directive(Asm *a, const char *name, char *rest) {
 				add_value(a, v, size);
 			} else if (*item && size == 4) {
 				if (strlen(item) >= NAME_LEN) return fail(a, "label too long", item);
+				char text[NAME_LEN];
+				strcpy(text, item);
+				long addend = 0;
+				char *sign = strpbrk(text + 1, "+-"); /* label+8 or label-4 */
+				if (sign != NULL) {
+					if (parse_number(sign + 1, &addend)) return fail(a, "bad offset in", item);
+					if (*sign == '-') addend = -addend;
+					*sign = '\0';
+				}
 				a->fixups = grow(a->fixups, a->n_fixups, &a->cap_fixups, sizeof *a->fixups);
 				Fixup *f = &a->fixups[a->n_fixups++];
 				f->offset = a->n_data;
 				f->line = a->line;
-				strcpy(f->label, item);
+				f->addend = addend;
+				strcpy(f->label, text);
 				add_value(a, 0, 4);
 			} else {
 				return fail(a, "bad value in", name);
@@ -422,7 +433,7 @@ static int resolve(Asm *a) {
 		const Label *l = find_label(a, f->label, true);
 		if (l == NULL) l = find_label(a, f->label, false);
 		if (l == NULL) return fail(a, "undefined label", f->label);
-		for (int k = 0; k < 4; k++) a->data[f->offset + k] = (unsigned char) ((unsigned long) l->value >> (8 * k));
+		for (int k = 0; k < 4; k++) a->data[f->offset + k] = (unsigned char) ((unsigned long) (l->value + f->addend) >> (8 * k));
 	}
 	return 0;
 }

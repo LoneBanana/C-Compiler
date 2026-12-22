@@ -170,6 +170,61 @@ bool const_value(const Node *n, Const *out) {
 	}
 }
 
+bool address_value(const Node *n, const Symbol **sym, long long *offset) {
+	Const c;
+	switch (n->kind) {
+	case NODE_NAME: /* an array's name stands for its first element */
+		if (n->sym == NULL || !n->sym->global || !is_array(n->type)) return false;
+		*sym = n->sym;
+		*offset = 0;
+		return true;
+	case NODE_UNARY: {
+		if (strcmp(n->tok->text, "&") != 0) return false;
+		const Node *target = n->left;
+		if (target->kind == NODE_NAME) {
+			if (target->sym == NULL || !target->sym->global) return false;
+			*sym = target->sym;
+			*offset = 0;
+			return true;
+		}
+		if (target->kind == NODE_INDEX) { /* &a[3] */
+			const Node *base = target->left;
+			if (!address_value(base, sym, offset) || !const_value(target->right, &c)) return false;
+			*offset += c.i * element_size(decay(base->type));
+			return true;
+		}
+		return false;
+	}
+	case NODE_CAST: /* from one kind of pointer to another */
+		return is_pointer(decay(n->type)) && is_pointer(decay(n->left->type))
+		    && address_value(n->left, sym, offset);
+	case NODE_BINARY: { /* address + 4, 2 + address, address - 1 */
+		const char *op = n->tok->text;
+		bool plus = strcmp(op, "+") == 0;
+		if (!is_pointer(n->operand) || (!plus && strcmp(op, "-") != 0)) return false;
+		const Node *pointer = n->left, *count = n->right;
+		if (plus && !is_pointer(decay(pointer->type))) {
+			pointer = n->right;
+			count = n->left;
+		}
+		if (!address_value(pointer, sym, offset) || !const_value(count, &c)) return false;
+		long long bytes = c.i * element_size(n->operand);
+		*offset += plus ? bytes : -bytes;
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+/* Can the program start out with n as a global's value? */
+static bool known_before_running(const Node *n, Type type) {
+	Const c;
+	const Symbol *sym;
+	long long offset;
+	return const_value(n, &c) || (is_pointer(decay(type)) && address_value(n, &sym, &offset));
+}
+
 /* ---------- symbols ---------- */
 
 static Symbol *new_symbol(Sema *s, SymbolKind kind, const char *name, Type type, int line) {
@@ -482,8 +537,7 @@ static int variable(Sema *s, Node *n) {
 			if (value(s, *v)) return -1;
 			if (!assignable(element, (*v)->type, *v)) return error(*v, "wrong type in initializer");
 			if (convert(v, element)) return -1;
-			Const ignored;
-			if (n->sym->global && !const_value(*v, &ignored)) return error(*v, "a global initializer must be constant");
+			if (n->sym->global && !known_before_running(*v, element)) return error(*v, "a global initializer must be constant");
 		}
 		return 0;
 	}
@@ -492,8 +546,7 @@ static int variable(Sema *s, Node *n) {
 	if (!assignable(type, init->type, init)) return error(n, "wrong type in initializer of '%s'", n->tok->text);
 	if (convert(&n->left, type)) return -1;
 	init = n->left;
-	Const ignored;
-	if (n->sym->global && init->kind != NODE_STR && !const_value(init, &ignored)) {
+	if (n->sym->global && init->kind != NODE_STR && !known_before_running(init, type)) {
 		return error(n, "a global initializer must be constant");
 	}
 	return 0;

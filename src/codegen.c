@@ -605,6 +605,18 @@ static unsigned long long constant_bits(const Node *n, Type t) {
 	return bits;
 }
 
+/* A pointer set to an address. Where the global ends up is not known yet, so
+ * the data names it and the assembler fills in the number. Returns false if n
+ * is not such an address. */
+static bool address_datum(Gen *g, const Node *n, Type t) {
+	const Symbol *sym;
+	long long offset;
+	if (!is_pointer(t) || !address_value(n, &sym, &offset)) return false;
+	if (offset != 0) INS(".word %s%+lld", sym->name, offset);
+	else INS(".word %s", sym->name);
+	return true;
+}
+
 static void global_variable(Gen *g, const Node *n) {
 	const Node *init = n->left;
 	Type element = n->type;
@@ -623,14 +635,16 @@ static void global_variable(Gen *g, const Node *n) {
 	}
 	if (!is_array(n->type)) {
 		if (init->kind == NODE_STR) INS(".word .Lstr%d", add_string(g, init)); /* char *s = "..." */
-		else datum(g, constant_bits(init, element), size);
+		else if (!address_datum(g, init, element)) datum(g, constant_bits(init, element), size);
 		return;
 	}
 	int i = 0;
 	if (init->kind == NODE_STR) {
 		for (; i < count && i < init->tok->value; i++) datum(g, (unsigned char) init->tok->text[i], 1);
 	} else {
-		for (const Node *v = init->left; v != NULL; v = v->next, i++) datum(g, constant_bits(v, element), size);
+		for (const Node *v = init->left; v != NULL; v = v->next, i++) {
+			if (!address_datum(g, v, element)) datum(g, constant_bits(v, element), size);
+		}
 	}
 	if (i < count) INS(".space %d", (count - i) * size);
 }
