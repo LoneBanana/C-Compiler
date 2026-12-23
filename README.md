@@ -26,6 +26,14 @@ A small C to FPGA compiler:
 | `src/units.c` | the Verilog for `long long`, `float` and `double` |
 | `verilog/tb.v` | testbench |
 
+## Testing and results
+
+    make check                  # compare every program in bench/programs with clang
+
+Programs are checked against clang, value for value, in simulation; 26 of the
+30 PolyBench/C kernels run and match. See [bench/RESULTS.md](bench/RESULTS.md)
+for the numbers and how to reproduce them.
+
 ## The grammar
 
 Each kind of statement is one line in `statement_rules` in `src/parse_utils.c`:
@@ -49,13 +57,13 @@ precedence are in `operator_rules` below it.
 
 The sizes are those of 32-bit ARM, so `long` is 4 bytes (on a 64-bit Mac or
 Linux it is 8). Also: `void`, `signed` and `unsigned`, `typedef`,
-one-dimensional arrays, strings, functions and recursion, `if`, `while`, `do`,
+arrays of up to three dimensions, strings, functions and recursion, `if`, `while`, `do`,
 `for`, `break`, `continue`, `return`, casts and the usual operators. `__in()`
 reads the input port and `__out(x)` writes the output port; both are `int`.
 
 Not supported: `struct`, `union`, `enum`, `switch`, `sizeof`, `goto`,
-`long double`, `static`, `const`, multi-dimensional arrays, function pointers,
-the preprocessor and the standard library.
+`long double`, `static`, `const`, arrays of four or more dimensions, function
+pointers, the preprocessor and the standard library.
 
 ### typedef
 
