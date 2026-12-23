@@ -39,12 +39,7 @@ static bool is_op(const Node *n, const char *op) { return strcmp(n->tok->text, o
 
 /* The type a node's value has once it is in registers. */
 static Type value_type(const Node *n) {
-	Type t = n->type;
-	if (is_array(t)) {
-		t.ptr++;
-		t.len = -1;
-	}
-	return t;
+	return decay(n->type);
 }
 
 static bool is_wide(Type t) {

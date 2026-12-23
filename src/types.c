@@ -26,6 +26,23 @@ const char *base_name(BaseType base) {
 	return info[base].name;
 }
 
+Type decay(Type t) {
+	if (is_array(t)) {
+		t.ptr++;
+		t.len = -1;
+	}
+	return t;
+}
+
+Type pointee(Type t) {
+	t.ptr--;
+	return t;
+}
+
+bool same_type(Type a, Type b) {
+	return a.base == b.base && a.ptr == b.ptr && a.len == b.len;
+}
+
 int element_size(Type t) {
 	if (is_array(t)) return t.ptr > 0 ? 4 : info[t.base].size;
 	return t.ptr > 1 ? 4 : info[t.base].size;

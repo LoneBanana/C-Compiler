@@ -24,20 +24,6 @@ static int error(const Node *n, const char *fmt, ...) {
 
 /* ---------- types ---------- */
 
-/* An array used as a value becomes a pointer to its first element. */
-static Type decay(Type t) {
-	if (is_array(t)) {
-		t.ptr++;
-		t.len = -1;
-	}
-	return t;
-}
-
-static Type pointee(Type t) {
-	t.ptr--;
-	return t;
-}
-
 static bool is_zero(const Node *n) {
 	while (n->kind == NODE_CAST) n = n->left;
 	return n->kind == NODE_NUM && n->tok->kind != TOK_FNUM && n->tok->value == 0;
@@ -70,9 +56,9 @@ static bool assignable_exactly(Type dst, Type src, const Node *n) {
 	if (!is_pointer(dst)) return false;
 	if (is_zero(n)) return true;
 	if (!is_pointer(src)) return false;
-	if ((dst.base == TY_VOID && dst.ptr == 1) || (src.base == TY_VOID && src.ptr == 1)) return true;
+	if (is_void_pointer(dst) || is_void_pointer(src)) return true;
 	/* signed and unsigned versions of a type are still different types */
-	return dst.base == src.base && dst.ptr == src.ptr;
+	return same_type(dst, src);
 }
 
 /* Like assignable_exactly, but a pointer of another type is accepted with a
@@ -310,7 +296,7 @@ static int binary_type(const Node *n, const char *op, const Node *a, const Node 
 			return 0;
 		}
 		Type p = is_pointer(x) ? x : y;
-		if (p.ptr == 1 && p.base == TY_VOID) return error(n, "cannot do arithmetic on a void pointer");
+		if (is_void_pointer(p)) return error(n, "cannot do arithmetic on a void pointer");
 		*operand = p;
 		if (!strcmp(op, "+") && is_pointer(x) != is_pointer(y) && is_integer(is_pointer(x) ? y : x)) {
 			*result = p;
@@ -395,7 +381,7 @@ static int expr(Sema *s, Node *n) {
 		}
 		return 0;
 	case NODE_STR:
-		n->type = (Type) { TY_CHAR, 1, -1 };
+		n->type = (Type) { .base = TY_CHAR, .ptr = 1, .len = -1 }; /* char * */
 		return 0;
 	case NODE_NAME: {
 		Symbol *sym = lookup(&s->table, n->tok->text);
@@ -430,7 +416,7 @@ static int expr(Sema *s, Node *n) {
 			if (is_void(n->type)) return error(n, "cannot dereference a void pointer");
 		} else if (!strcmp(op, "++") || !strcmp(op, "--")) {
 			if (!is_lvalue(n->left) || !is_scalar(t)) return error(n, "'%s' needs a variable or element", op);
-			if (is_pointer(t) && t.ptr == 1 && t.base == TY_VOID) return error(n, "cannot do arithmetic on a void pointer");
+			if (is_void_pointer(t)) return error(n, "cannot do arithmetic on a void pointer");
 			n->type = t;
 			n->operand = is_pointer(t) ? t : promoted(t);
 		} else if (!strcmp(op, "!")) {
@@ -448,7 +434,7 @@ static int expr(Sema *s, Node *n) {
 		if (expr(s, n->left)) return -1;
 		Type t = n->left->type;
 		if (!is_lvalue(n->left) || !is_scalar(t)) return error(n, "'%s' needs a variable or element", n->tok->text);
-		if (is_pointer(t) && t.ptr == 1 && t.base == TY_VOID) return error(n, "cannot do arithmetic on a void pointer");
+		if (is_void_pointer(t)) return error(n, "cannot do arithmetic on a void pointer");
 		n->type = t;
 		n->operand = is_pointer(t) ? t : promoted(t);
 		return 0;
@@ -639,10 +625,6 @@ static int statement(Sema *s, Node *n) {
 }
 
 /* ---------- functions ---------- */
-
-static bool same_type(Type a, Type b) {
-	return a.base == b.base && a.ptr == b.ptr;
-}
 
 static int function(Sema *s, Node *n) {
 	const char *name = n->tok->text;
