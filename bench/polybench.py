@@ -7,9 +7,8 @@ the kernels that already fit.
 
 Kernels are preprocessed by clang (our compiler has no preprocessor) with the
 smallest data set and arrays on the stack. To run one, an adapter removes
-`static`, turns the `[40 + 0]` that PolyBench writes into `[40]`, and prints
-the live-out values with __out instead of fprintf, bit for bit. The kernel's
-own code is untouched.
+`static` and prints the live-out values with __out instead of fprintf, bit for
+bit. The kernel's own code is untouched.
 """
 import argparse
 import os
@@ -26,13 +25,12 @@ STUBS = ["stdio.h", "stdlib.h", "string.h", "unistd.h", "math.h"]
 # Things in a kernel that our compiler cannot take. The adapter deals with the
 # ones marked True; the others need work on the compiler.
 BLOCKERS = [
-    ("2D/3D arrays", r"\]\s*\[", False),
+    ("4D arrays", r"\]\s*\[[^]]*\]\s*\[[^]]*\]\s*\[", False),
     ("math library", r"\b(sqrtf?|powf?|expf?|ceil|floor|fabsf?|abs)\s*\(", False),
     ("struct", r"\bstruct\b", False),
     ("sizeof", r"\bsizeof\b", False),
     ("comma operator", r"\bfor\s*\([^;()]*,", False),
     ("static", r"\bstatic\b", True),
-    ("size like [40 + 0]", r"\+\s*0\s*\]", True),
 ]
 
 
@@ -82,7 +80,6 @@ def adapt(text):
         return f"{{ double v_ = {value}; int *w_ = (int *) &v_; __out(w_[0]); __out(w_[1]); }}"
 
     text = re.sub(r"\bstatic\b", "", text)
-    text = re.sub(r"\+\s*0\s*\]", "]", text)
     # values become __out; the banners around them go
     text = re.sub(r'fprintf\s*\(\s*stderr\s*,\s*"([^"]*%[^"s]*)"\s*,\s*([^;]*)\)\s*;', dump, text)
     text = re.sub(r"fprintf\s*\([^;]*\)\s*;", ";", text)
