@@ -471,34 +471,46 @@ static void jump_if_zero(Gen *g, const Node *n, int target) {
 	INS("beq .L%d", target);
 }
 
-static void local_variable(Gen *g, const Node *n) {
-	const Node *init = n->left;
-	if (init == NULL) return;
-	if (!is_array(n->type)) {
-		expr(g, init);
-		store(g, n->type, "r11", n->sym->offset);
-		return;
-	}
-	/* arrays: write the given values, then zeros */
-	Type element = pointee(decay(n->type));
+/* Writes the initializer of a local array, or of a row of one, of type t,
+ * which starts at r11 + offset: the values given, then zeros for the rest. */
+static void local_array(Gen *g, Type t, const Node *init, int offset) {
+	Type element = pointee(decay(t));
 	int size = type_size(element);
 	int i = 0;
 	if (init->kind == NODE_STR) {
-		for (; i < n->type.len && i < init->tok->value; i++) {
+		for (; i < t.len && i < init->tok->value; i++) {
 			INS("mov r0, #%d", (unsigned char) init->tok->text[i]);
-			store(g, element, "r11", n->sym->offset + i);
+			store(g, element, "r11", offset + i);
 		}
 	} else {
 		for (const Node *v = init->left; v != NULL; v = v->next, i++) {
-			expr(g, v);
-			store(g, element, "r11", n->sym->offset + i * size);
+			if (is_array(element)) {
+				local_array(g, element, v, offset + i * size);
+			} else {
+				expr(g, v);
+				store(g, element, "r11", offset + i * size);
+			}
 		}
 	}
-	if (i < n->type.len) {
+	/* the zeros, one store per value: rows left out are all zeros */
+	Type one = single(t);
+	int zeros = (t.len - i) * size / type_size(one);
+	if (zeros > 0) {
 		INS("mov r0, #0");
-		if (size == 8) INS("mov r1, #0");
+		if (type_size(one) == 8) INS("mov r1, #0");
 	}
-	for (; i < n->type.len; i++) store(g, element, "r11", n->sym->offset + i * size);
+	for (int k = 0; k < zeros; k++) store(g, one, "r11", offset + i * size + k * type_size(one));
+}
+
+static void local_variable(Gen *g, const Node *n) {
+	const Node *init = n->left;
+	if (init == NULL) return;
+	if (is_array(n->type)) {
+		local_array(g, n->type, init, n->sym->offset);
+		return;
+	}
+	expr(g, init);
+	store(g, n->type, "r11", n->sym->offset);
 }
 
 static void epilogue(Gen *g) {
@@ -637,36 +649,33 @@ static bool address_datum(Gen *g, const Node *n, Type t) {
 	return true;
 }
 
-static void global_variable(Gen *g, const Node *n) {
-	const Node *init = n->left;
-	Type element = n->type;
-	int count = 1;
-	if (is_array(n->type)) {
-		count = n->type.len;
-		element = pointee(decay(n->type));
-	}
+/* Writes the data of a global array, or of a row of one, of type t: the
+ * values given, then zeros for the rest. */
+static void global_array(Gen *g, Type t, const Node *init) {
+	Type element = pointee(decay(t));
 	int size = type_size(element);
-	INS(".balign %d", type_size(single(n->type)) == 8 ? 8 : 4);
-	fprintf(g->out, "%s:\n", n->sym->name);
-
-	if (init == NULL) {
-		INS(".space %d", count * size);
-		return;
-	}
-	if (!is_array(n->type)) {
-		if (init->kind == NODE_STR) INS(".word .Lstr%d", add_string(g, init)); /* char *s = "..." */
-		else if (!address_datum(g, init, element)) datum(g, constant_bits(init, element), size);
-		return;
-	}
 	int i = 0;
 	if (init->kind == NODE_STR) {
-		for (; i < count && i < init->tok->value; i++) datum(g, (unsigned char) init->tok->text[i], 1);
+		for (; i < t.len && i < init->tok->value; i++) datum(g, (unsigned char) init->tok->text[i], 1);
 	} else {
 		for (const Node *v = init->left; v != NULL; v = v->next, i++) {
-			if (!address_datum(g, v, element)) datum(g, constant_bits(v, element), size);
+			if (is_array(element)) global_array(g, element, v);
+			else if (!address_datum(g, v, element)) datum(g, constant_bits(v, element), size);
 		}
 	}
-	if (i < count) INS(".space %d", (count - i) * size);
+	if (i < t.len) INS(".space %d", (t.len - i) * size);
+}
+
+static void global_variable(Gen *g, const Node *n) {
+	const Node *init = n->left;
+	Type t = n->type;
+	INS(".balign %d", type_size(single(t)) == 8 ? 8 : 4);
+	fprintf(g->out, "%s:\n", n->sym->name);
+
+	if (init == NULL) INS(".space %d", type_size(t));
+	else if (is_array(t)) global_array(g, t, init);
+	else if (init->kind == NODE_STR) INS(".word .Lstr%d", add_string(g, init)); /* char *s = "..." */
+	else if (!address_datum(g, init, t)) datum(g, constant_bits(init, t), type_size(t));
 }
 
 int generate(const Node *program, FILE *out) {

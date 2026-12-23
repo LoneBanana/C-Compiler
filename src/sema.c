@@ -506,6 +506,34 @@ static bool holds_chars(Type t) {
 	return is_array(t) && t.inner[0] == 0 && t.ptr == 0 && (t.base == TY_CHAR || t.base == TY_UCHAR);
 }
 
+/* Checks the values in the { } of `var`'s array, or a row of it, of type t.
+ * A row needs { } of its own, as in {{1, 2}, {3, 4}}, or a string if it holds
+ * chars. Values left out are zero, as in C. */
+static int array_values(Sema *s, const Node *var, Type t, Node *list) {
+	Type element = pointee(decay(t));
+	int count = 0;
+	for (Node **v = &list->left; *v != NULL; v = &(*v)->next) {
+		if (++count > t.len) return error(*v, "too many values for '%s'", var->tok->text);
+		if (!is_array(element)) {
+			if ((*v)->kind == NODE_INIT_LIST) return error(*v, "a single value takes no { }");
+			if (value(s, *v)) return -1;
+			if (!assignable(element, (*v)->type, *v)) return error(*v, "wrong type in initializer");
+			if (convert(v, element)) return -1;
+			if (var->sym->global && !known_before_running(*v, element)) {
+				return error(*v, "a global initializer must be constant");
+			}
+		} else if (holds_chars(element) && (*v)->kind == NODE_STR) {
+			/* a string may drop its final zero to fit exactly */
+			if ((*v)->tok->value > element.len) return error(*v, "string too long for a row of '%s'", var->tok->text);
+		} else if ((*v)->kind != NODE_INIT_LIST) {
+			return error(*v, "each row of '%s' needs { } of its own, as in {{1, 2}, {3, 4}}", var->tok->text);
+		} else if (array_values(s, var, element, *v)) {
+			return -1;
+		}
+	}
+	return 0;
+}
+
 static int variable(Sema *s, Node *n) {
 	Type type = n->type;
 	Node *init = n->left;
@@ -522,8 +550,9 @@ static int variable(Sema *s, Node *n) {
 		}
 		if (type.len == 0) type.len = count;
 		if (type.len == 0) return error(n, "array '%s' needs a size", n->tok->text);
-		/* a string may drop its final zero to fit exactly */
-		if (count > type.len + from_string) return error(n, "too many values for '%s'", n->tok->text);
+		/* a string may drop its final zero to fit exactly. (array_values
+		 * counts the values in { }, to say first if a row lacks its { }.) */
+		if (from_string && count > type.len + 1) return error(n, "too many values for '%s'", n->tok->text);
 	}
 	if (type_size(type) > 1 << 20) return error(n, "'%s' is too large", n->tok->text);
 	if (declare_variable(s, n, type)) return -1;
@@ -534,17 +563,7 @@ static int variable(Sema *s, Node *n) {
 	}
 	if (init == NULL || from_string) return 0;
 
-	if (is_array(type)) {
-		Type element = pointee(decay(type));
-		if (is_array(element)) return error(n, "initializing a 2D or 3D array is not supported yet");
-		for (Node **v = &init->left; *v != NULL; v = &(*v)->next) {
-			if (value(s, *v)) return -1;
-			if (!assignable(element, (*v)->type, *v)) return error(*v, "wrong type in initializer");
-			if (convert(v, element)) return -1;
-			if (n->sym->global && !known_before_running(*v, element)) return error(*v, "a global initializer must be constant");
-		}
-		return 0;
-	}
+	if (is_array(type)) return array_values(s, n, type, init);
 	if (init->kind == NODE_INIT_LIST) return error(n, "'%s' is not an array", n->tok->text);
 	if (value(s, init)) return -1;
 	if (!assignable(type, init->type, init)) return error(n, "wrong type in initializer of '%s'", n->tok->text);

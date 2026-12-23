@@ -619,7 +619,8 @@ done:
 
 /* ---------- declarations ---------- */
 
-/* '{' expression {',' expression} [','] '}' */
+/* '{' item {',' item} [','] '}'. An item is a value or, for a row of a 2D
+ * array, a list of its own: {{1, 2}, {3, 4}}. */
 static Node *init_list(Parser *p) {
 	Node *n = new_node(NODE_INIT_LIST, peek(p));
 	if (n == NULL) return NULL;
@@ -627,7 +628,7 @@ static Node *init_list(Parser *p) {
 
 	Node **tail = &n->left;
 	while (!is_word(peek(p), "}")) {
-		*tail = expression(p);
+		*tail = is_word(peek(p), "{") ? init_list(p) : expression(p);
 		if (*tail == NULL) goto fail;
 		tail = &(*tail)->next;
 		if (!is_word(peek(p), ",")) break;
