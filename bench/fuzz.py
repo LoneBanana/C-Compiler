@@ -4,6 +4,7 @@
     brew install csmith
     python3 bench/fuzz.py --count 200
     python3 bench/fuzz.py --first 17 --count 1 --no-pointers   # one program again
+    python3 bench/fuzz.py --max-array-dim 3                     # with 2D and 3D arrays
 
 Csmith is told to leave out what the compiler has no support for. An adapter
 then does what our missing preprocessor would, removes `static` and `inline`,
@@ -28,7 +29,7 @@ OUT = run.OUT / "fuzz"
 # Features Csmith must not use.
 ALWAYS = ["--no-structs", "--no-unions", "--no-bitfields", "--no-packed-struct", "--no-volatiles",
           "--no-volatile-pointers", "--no-consts", "--no-const-pointers", "--no-comma-operators",
-          "--no-jumps", "--max-array-dim", "1"]
+          "--no-jumps"]
 
 # What stands in for csmith.h: its types and limits, without the C library.
 HEADER = """
@@ -115,6 +116,8 @@ def main():
     parser.add_argument("--first", type=int, default=1, help="first seed")
     parser.add_argument("--seeds", type=int, nargs="+", help="exactly these seeds, instead of --first and --count")
     parser.add_argument("--no-pointers", action="store_true", help="ask Csmith for programs without pointers")
+    parser.add_argument("--max-array-dim", type=int, choices=[1, 2, 3], default=1,
+                        help="most dimensions an array may have (a seed gives another program for each)")
     parser.add_argument("--jobs", type=int, default=os.cpu_count())
     parser.add_argument("--timeout", type=float, default=60, help="seconds allowed for each step")
     parser.add_argument("--cycles", type=int, default=10_000_000, help="clock cycles the hardware may run")
@@ -128,7 +131,7 @@ def main():
     (OUT / "include").mkdir(parents=True, exist_ok=True)
     (OUT / "include" / "csmith.h").write_text(HEADER)
     safe = safe_functions(include)
-    csmith_args = ["--no-pointers"] if args.no_pointers else []
+    csmith_args = ["--max-array-dim", str(args.max_array_dim)] + (["--no-pointers"] if args.no_pointers else [])
     run_args = argparse.Namespace(cc=os.environ.get("CC", "gcc"), driver=str(run.ROOT / "bin" / "driver"),
                                   memory=65536, timeout=args.timeout, cycles=args.cycles,
                                   simulator=args.simulator)
@@ -151,7 +154,8 @@ def main():
                 slow.append(seed)
 
     print(f"{len(seeds)} programs, seeds {min(seeds)} to {max(seeds)}"
-          + (", without pointers" if args.no_pointers else ""))
+          + (", without pointers" if args.no_pointers else "")
+          + (f", arrays of up to {args.max_array_dim} dimensions" if args.max_array_dim > 1 else ""))
     print("  " + ", ".join(f"{count[s]} {s}" for s in run.STATUSES))
     if reasons:
         print("why programs were rejected (first error only):")
