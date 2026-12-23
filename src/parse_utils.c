@@ -638,6 +638,68 @@ fail:
 	return NULL;
 }
 
+/* Works out a constant whole-number expression, such as the `40 + 0` that
+ * PolyBench writes as an array size. Only numbers and operators: the language
+ * has no named constants. Everything stays within 32 bits, so nothing here can
+ * overflow; anything bigger is not a sensible size anyway. False if n is not
+ * such a constant. */
+static bool fold(const Node *n, long long *out) {
+	const long long limit = 1LL << 31;
+	long long a, b;
+	switch (n->kind) {
+	case NODE_NUM:
+		if (n->tok->kind == TOK_FNUM || n->tok->value < 0 || n->tok->value >= limit) return false;
+		*out = n->tok->value;
+		return true;
+	case NODE_UNARY:
+		if (!fold(n->left, &a)) return false;
+		if (is_word(n->tok, "-")) *out = -a;
+		else if (is_word(n->tok, "+")) *out = a;
+		else if (is_word(n->tok, "~")) *out = ~a;
+		else return false;
+		return *out >= -limit && *out < limit;
+	case NODE_BINARY:
+		if (!fold(n->left, &a) || !fold(n->right, &b)) return false;
+		if (is_word(n->tok, "+")) *out = a + b;
+		else if (is_word(n->tok, "-")) *out = a - b;
+		else if (is_word(n->tok, "*")) *out = a * b;
+		else if (is_word(n->tok, "/") && b != 0) *out = a / b;
+		else if (is_word(n->tok, "%") && b != 0) *out = a % b;
+		else if (is_word(n->tok, "<<") && b >= 0 && b < 32) *out = a * (1LL << b);
+		else if (is_word(n->tok, ">>") && b >= 0 && b < 32) *out = a >> b;
+		else return false;
+		return *out >= -limit && *out < limit;
+	default:
+		return false;
+	}
+}
+
+/* '[' [size] ']'. *len becomes the size, or 0 if there is none. */
+static int bracketed_size(Parser *p, int *len) {
+	if (expect(p, "[")) return -1;
+	*len = 0;
+	if (is_word(peek(p), "]")) {
+		p->pos++;
+		return 0;
+	}
+	const Token *start = peek(p);
+	Node *size = expression(p);
+	if (size == NULL) return -1;
+	long long value;
+	bool constant = fold(size, &value);
+	free_tree(size);
+	if (!constant) {
+		fprintf(stderr, "line %d: error: an array size must be a constant whole number\n", start->line);
+		return -1;
+	}
+	if (value < 1 || value > 65536) {
+		fprintf(stderr, "line %d: error: array size must be between 1 and 65536\n", start->line);
+		return -1;
+	}
+	*len = (int) value;
+	return expect(p, "]");
+}
+
 /* ['[' [size] ']'] after a name */
 static int array_suffix(Parser *p, Type *type) {
 	if (is_word(peek(p), "[")) {
@@ -645,17 +707,7 @@ static int array_suffix(Parser *p, Type *type) {
 			fprintf(stderr, "line %d: error: multi-dimensional arrays are not supported\n", peek(p)->line);
 			return -1;
 		}
-		p->pos++;
-		type->len = 0;
-		if (peek(p)->kind == TOK_NUM || peek(p)->kind == TOK_CHAR) {
-			if (peek(p)->value < 1 || peek(p)->value > 65536) {
-				fprintf(stderr, "line %d: error: array size must be between 1 and 65536\n", peek(p)->line);
-				return -1;
-			}
-			type->len = (int) peek(p)->value;
-			p->pos++;
-		}
-		if (expect(p, "]")) return -1;
+		if (bracketed_size(p, &type->len)) return -1;
 		if (is_word(peek(p), "[")) {
 			fprintf(stderr, "line %d: error: multi-dimensional arrays are not supported\n", peek(p)->line);
 			return -1;
@@ -763,9 +815,8 @@ static Node *declaration(Parser *p) {
 			if (is_name(p, peek(p))) p->pos++;
 			else (*tail)->tok = NULL; /* prototypes may omit names */
 			if (is_word(peek(p), "[")) { /* int a[] means int *a */
-				p->pos++;
-				if (peek(p)->kind == TOK_NUM) p->pos++;
-				if (expect(p, "]")) goto fail;
+				int ignored;
+				if (bracketed_size(p, &ignored)) goto fail;
 				if (is_array(param)) goto fail;
 				param.ptr++;
 			} else if (is_array(param)) { /* so does a typedef'd array */
