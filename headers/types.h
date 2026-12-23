@@ -15,21 +15,31 @@ typedef enum {
 } Class;
 
 static inline bool is_array(Type t)    { return t.len >= 0; }
-static inline bool is_pointer(Type t)  { return !is_array(t) && t.ptr > 0; }
-static inline bool is_void(Type t)     { return !is_array(t) && t.ptr == 0 && t.base == TY_VOID; }
-static inline bool is_floating(Type t) { return !is_array(t) && t.ptr == 0 && (t.base == TY_FLOAT || t.base == TY_DOUBLE); }
-static inline bool is_integer(Type t)  { return !is_array(t) && t.ptr == 0 && t.base >= TY_CHAR && t.base <= TY_ULLONG; }
+/* A pointer to a row of a 2D or 3D array (see Type). */
+static inline bool is_row_pointer(Type t) { return !is_array(t) && t.inner[0] > 0; }
+static inline bool is_pointer(Type t)  { return is_row_pointer(t) || (!is_array(t) && t.ptr > 0); }
+/* Neither an array nor a pointer: a number, or void. */
+static inline bool is_plain(Type t)    { return !is_array(t) && !is_pointer(t); }
+static inline bool is_void(Type t)     { return is_plain(t) && t.base == TY_VOID; }
+static inline bool is_floating(Type t) { return is_plain(t) && (t.base == TY_FLOAT || t.base == TY_DOUBLE); }
+static inline bool is_integer(Type t)  { return is_plain(t) && t.base >= TY_CHAR && t.base <= TY_ULLONG; }
 static inline bool is_arithmetic(Type t) { return is_integer(t) || is_floating(t); }
 static inline bool is_scalar(Type t)   { return is_pointer(t) || is_arithmetic(t); }
 
-static inline bool is_void_pointer(Type t) { return is_pointer(t) && t.ptr == 1 && t.base == TY_VOID; }
+static inline bool is_void_pointer(Type t) {
+	return is_pointer(t) && !is_row_pointer(t) && t.ptr == 1 && t.base == TY_VOID;
+}
 
 static inline Type basic(BaseType base) { return (Type) { .base = base, .len = -1 }; }
 
-/* An array used as a value becomes a pointer to its first element. */
+/* An array used as a value becomes a pointer to its first element:
+ * int[4] becomes int *, and double[4][5] becomes a pointer to double[5]. */
 Type decay(Type t);
-/* What a pointer points to. */
+/* What a pointer points to. For a row pointer, that is the row: an array. */
 Type pointee(Type t);
+/* &x for an x of type t: the type of a pointer to it. False if that would be
+ * a pointer to a pointer to an array, or to a 3D array (see Type). */
+bool pointer_to(Type t, Type *out);
 /* Are a and b exactly the same type? */
 bool same_type(Type a, Type b);
 

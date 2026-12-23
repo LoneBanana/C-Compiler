@@ -384,14 +384,16 @@ static int base_type(Parser *p, Type *out) {
 	return 0;
 }
 
-/* Reads any '*'s and adds them to the type. */
+/* Reads any '*'s and adds them to the type. A '*' after an array type, which
+ * can only be a typedef, makes a pointer to that array: with
+ * `typedef double row[20];`, `row *p` is the row pointer `double (*p)[20]`. */
 static int stars(Parser *p, Type *type) {
 	while (is_word(peek(p), "*")) {
-		if (is_array(*type)) {
-			fprintf(stderr, "line %d: error: pointers to arrays are not supported\n", peek(p)->line);
+		if (!pointer_to(*type, type)) {
+			fprintf(stderr, "line %d: error: pointers to pointers to arrays, and to 3D arrays, "
+			                "are not supported\n", peek(p)->line);
 			return -1;
 		}
-		type->ptr++;
 		p->pos++;
 	}
 	return 0;
@@ -700,19 +702,52 @@ static int bracketed_size(Parser *p, int *len) {
 	return expect(p, "]");
 }
 
-/* ['[' [size] ']'] after a name */
+/* Any '[' size ']' after a name. Only the first size may be left out.
+ *
+ * If the type already is an array, from a typedef, the sizes written here go
+ * in front of its own: with `typedef int row[5];`, `row a[4]` is `int a[4][5]`.
+ * Either way there may be at most three sizes in all. */
 static int array_suffix(Parser *p, Type *type) {
-	if (is_word(peek(p), "[")) {
-		if (is_array(*type)) {
-			fprintf(stderr, "line %d: error: multi-dimensional arrays are not supported\n", peek(p)->line);
+	enum { MOST = 3 };
+	int sizes[MOST + 2]; /* room for what a typedef adds, to report it */
+	int count = 0;
+	const Token *start = peek(p);
+	while (is_word(peek(p), "[")) {
+		if (count == MOST) {
+			fprintf(stderr, "line %d: error: arrays may have at most %d dimensions\n", peek(p)->line, MOST);
 			return -1;
 		}
-		if (bracketed_size(p, &type->len)) return -1;
-		if (is_word(peek(p), "[")) {
-			fprintf(stderr, "line %d: error: multi-dimensional arrays are not supported\n", peek(p)->line);
+		if (bracketed_size(p, &sizes[count])) return -1;
+		if (count > 0 && sizes[count] == 0) {
+			fprintf(stderr, "line %d: error: only the first size of an array may be left out\n", start->line);
 			return -1;
 		}
+		count++;
 	}
+	if (count == 0) return 0;
+	if (is_row_pointer(*type)) {
+		fprintf(stderr, "line %d: error: arrays of pointers to arrays are not supported\n", start->line);
+		return -1;
+	}
+
+	/* then the typedef's own sizes */
+	if (is_array(*type)) {
+		sizes[count++] = type->len;
+		for (int k = 0; k < 2 && type->inner[k] > 0; k++) sizes[count++] = type->inner[k];
+	}
+	if (count > MOST) {
+		fprintf(stderr, "line %d: error: arrays may have at most %d dimensions\n", start->line, MOST);
+		return -1;
+	}
+	long long elements = 1;
+	for (int k = 0; k < count; k++) elements *= sizes[k] > 0 ? sizes[k] : 1;
+	if (elements > 1 << 20) {
+		fprintf(stderr, "line %d: error: this array is too large\n", start->line);
+		return -1;
+	}
+	type->len = sizes[0];
+	type->inner[0] = count > 1 ? sizes[1] : 0;
+	type->inner[1] = count > 2 ? sizes[2] : 0;
 	return 0;
 }
 
@@ -814,15 +849,11 @@ static Node *declaration(Parser *p) {
 			if (*tail == NULL) goto fail;
 			if (is_name(p, peek(p))) p->pos++;
 			else (*tail)->tok = NULL; /* prototypes may omit names */
-			if (is_word(peek(p), "[")) { /* int a[] means int *a */
-				int ignored;
-				if (bracketed_size(p, &ignored)) goto fail;
-				if (is_array(param)) goto fail;
-				param.ptr++;
-			} else if (is_array(param)) { /* so does a typedef'd array */
-				param.len = -1;
-				param.ptr++;
-			}
+			/* An array parameter is a pointer to its first element: int a[]
+			 * and int a[10] mean int *a, and double a[10][20] and
+			 * double a[][20] mean double (*a)[20]. So is a typedef'd array. */
+			if (array_suffix(p, &param)) goto fail;
+			param = decay(param);
 			(*tail)->type = param;
 			if ((*tail)->tok && remember(p, SYM_VAR, (*tail)->tok->text, param, (*tail)->tok->line)) goto fail;
 			tail = &(*tail)->next;
@@ -1050,9 +1081,19 @@ Node *parse_program(const trie *words, const Token *toks) {
 
 /* ---------- printing ---------- */
 
+/* [4][5] for an array's sizes; [5] for the rows a row pointer points to */
+static void print_sizes(Type t) {
+	if (is_array(t)) printf("[%d]", t.len);
+	for (int k = 0; k < 2 && t.inner[k] > 0; k++) printf("[%d]", t.inner[k]);
+}
+
 static void print_type(Type t) {
 	printf("%s", base_name(t.base));
 	for (int k = 0; k < t.ptr; k++) putchar('*');
+	if (is_row_pointer(t)) {
+		printf("(*)");
+		print_sizes(t);
+	}
 }
 
 /* Expressions print on one line in prefix form: (+ 1 (* 2 3)) */
@@ -1108,7 +1149,7 @@ static void print_stmt(const Node *n, int indent) {
 		printf("var ");
 		print_type(n->type);
 		printf(" %s", n->tok->text);
-		if (n->type.len >= 0) printf("[%d]", n->type.len);
+		if (is_array(n->type)) print_sizes(n->type);
 		if (n->left != NULL) {
 			printf(" = ");
 			print_expr(n->left);

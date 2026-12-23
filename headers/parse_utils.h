@@ -55,10 +55,19 @@ typedef enum {
 	TY_FLOAT, TY_DOUBLE
 } BaseType;
 
+/* An array has up to three sizes, outermost first: `double a[4][5][6]` has
+ * len 4 and inner {5, 6}. Its elements are base with ptr '*'s.
+ *
+ * A 2D or 3D array used as a value becomes a pointer to its first row, the
+ * "row pointer" `double (*)[5][6]`. That is the array with its first size
+ * forgotten: len -1, inner still {5, 6}. Since only arrays and row pointers
+ * have inner sizes, a pointer to a pointer to an array cannot be described,
+ * and is not supported. */
 typedef struct {
 	BaseType base;
-	int ptr;      /* number of '*' */
+	int ptr;      /* number of '*' on the element */
 	int len;      /* -1: not an array. 0: size comes from the initializer */
+	int inner[2]; /* sizes of the dimensions after the first; 0 if there are none */
 } Type;
 
 /* ---------- tree ---------- */

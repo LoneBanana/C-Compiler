@@ -56,10 +56,37 @@ static const char *suffix(Type t) {
 	}
 }
 
-/* How many places to shift a count of elements to get a count of bytes. */
-static int shift_for(Type pointer) {
-	int size = element_size(pointer);
-	return size == 8 ? 3 : size == 4 ? 2 : size == 2 ? 1 : 0;
+/* log2 of size if it is a power of two, or -1. */
+static int power_of_two(int size) {
+	for (int k = 0; k < 31; k++) {
+		if (size == 1 << k) return k;
+	}
+	return -1;
+}
+
+/* Turns the count of elements in `reg` into a count of bytes. An element of
+ * a 2D array is a whole row, such as 20 doubles: 160 bytes, which no shift
+ * gives. (Our hardware multiplies by a constant in one step; ARM would need
+ * the size in a register first.) */
+static void to_bytes(Gen *g, const char *reg, int size) {
+	int shift = power_of_two(size);
+	if (shift > 0) INS("lsl %s, %s, #%d", reg, reg, shift);
+	else if (shift < 0) INS("mul %s, %s, #%d", reg, reg, size);
+}
+
+/* The reverse, for the distance between two pointers: always a whole number
+ * of elements, so the division is exact. */
+static void to_elements(Gen *g, const char *reg, int size) {
+	int shift = power_of_two(size);
+	if (shift > 0) INS("asr %s, %s, #%d", reg, reg, shift);
+	else if (shift < 0) INS("sdiv %s, %s, #%d", reg, reg, size);
+}
+
+/* What an array is made of, under all its dimensions: double for
+ * double[4][5]. Any other type is itself. */
+static Type single(Type t) {
+	while (is_array(t)) t = pointee(decay(t));
+	return t;
 }
 
 /* ---------- moving values about ---------- */
@@ -208,8 +235,7 @@ static void address(Gen *g, const Node *n) {
 		expr(g, n->left);
 		INS("push {r0}");
 		expr(g, n->right);
-		int shift = shift_for(value_type(n->left));
-		if (shift) INS("lsl r0, r0, #%d", shift);
+		to_bytes(g, "r0", element_size(value_type(n->left)));
 		INS("pop {r1}");
 		INS("add r0, r1, r0");
 	} else { /* *p */
@@ -320,13 +346,13 @@ static void binary(Gen *g, const Node *n) {
 	pop_value(g, a);
 
 	if (is_pointer(n->operand) && (is_op(n, "+") || is_op(n, "-"))) {
-		int shift = shift_for(n->operand);
+		int size = element_size(n->operand);
 		if (is_pointer(a) && is_pointer(b)) { /* how many elements apart */
 			INS("sub r0, r0, r2");
-			if (shift) INS("asr r0, r0, #%d", shift);
+			to_elements(g, "r0", size);
 			return;
 		}
-		if (shift) INS("lsl %s, %s, #%d", is_pointer(a) ? "r2" : "r0", is_pointer(a) ? "r2" : "r0", shift);
+		to_bytes(g, is_pointer(a) ? "r2" : "r0", size);
 	}
 	arithmetic(g, op, n->operand);
 }
@@ -344,7 +370,7 @@ static void assign(Gen *g, const Node *n) {
 	char op[3] = {0};
 	memcpy(op, n->tok->text, strlen(n->tok->text) - 1);
 	to_second(g, value_type(n->right));
-	if (is_pointer(t) && shift_for(t)) INS("lsl r2, r2, #%d", shift_for(t));
+	if (is_pointer(t)) to_bytes(g, "r2", element_size(t));
 	INS("pop {r6}");
 	INS("mov r0, r6");
 	load(g, t);
@@ -368,7 +394,7 @@ static void expr(Gen *g, const Node *n) {
 		break;
 	case NODE_INDEX:
 		address(g, n);
-		load(g, n->type);
+		if (!is_array(n->type)) load(g, n->type); /* a row of a 2D array is its address */
 		break;
 	case NODE_CALL:
 		call(g, n);
@@ -406,7 +432,7 @@ static void expr(Gen *g, const Node *n) {
 				INS("mvn r0, r0");
 				if (class == CLASS_INT64) INS("mvn r1, r1");
 			} else if (is_op(n, "*")) {
-				load(g, n->type);
+				if (!is_array(n->type)) load(g, n->type); /* *p of a row pointer is a row */
 			} else if (is_op(n, "!")) {
 				test(g, t);
 				set_if(g, "eq");
@@ -454,8 +480,7 @@ static void local_variable(Gen *g, const Node *n) {
 		return;
 	}
 	/* arrays: write the given values, then zeros */
-	Type element = n->type;
-	element.len = -1;
+	Type element = pointee(decay(n->type));
 	int size = type_size(element);
 	int i = 0;
 	if (init->kind == NODE_STR) {
@@ -618,10 +643,10 @@ static void global_variable(Gen *g, const Node *n) {
 	int count = 1;
 	if (is_array(n->type)) {
 		count = n->type.len;
-		element.len = -1;
+		element = pointee(decay(n->type));
 	}
 	int size = type_size(element);
-	INS(".balign %d", size == 8 ? 8 : 4);
+	INS(".balign %d", type_size(single(n->type)) == 8 ? 8 : 4);
 	fprintf(g->out, "%s:\n", n->sym->name);
 
 	if (init == NULL) {

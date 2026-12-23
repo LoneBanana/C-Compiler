@@ -26,39 +26,62 @@ const char *base_name(BaseType base) {
 	return info[base].name;
 }
 
+/* Arrays and row pointers keep their sizes in len and inner (see Type in
+ * parse_utils.h). Moving between them only moves those sizes about. */
+
 Type decay(Type t) {
-	if (is_array(t)) {
-		t.ptr++;
-		t.len = -1;
-	}
+	if (!is_array(t)) return t;
+	if (t.inner[0] == 0) t.ptr++; /* int[4] -> int * */
+	t.len = -1;                   /* double[4][5] -> pointer to double[5] */
 	return t;
 }
 
 Type pointee(Type t) {
-	t.ptr--;
+	if (is_row_pointer(t)) { /* the row: its first size comes back as len */
+		t.len = t.inner[0];
+		t.inner[0] = t.inner[1];
+		t.inner[1] = 0;
+	} else {
+		t.ptr--;
+	}
 	return t;
 }
 
-bool same_type(Type a, Type b) {
-	return a.base == b.base && a.ptr == b.ptr && a.len == b.len;
+bool pointer_to(Type t, Type *out) {
+	if (is_row_pointer(t)) return false;
+	if (is_array(t)) { /* double[5] -> pointer to double[5]: len moves into inner */
+		if (t.inner[1] > 0) return false;
+		t.inner[1] = t.inner[0];
+		t.inner[0] = t.len;
+		t.len = -1;
+	} else {
+		t.ptr++;
+	}
+	*out = t;
+	return true;
 }
 
+bool same_type(Type a, Type b) {
+	return a.base == b.base && a.ptr == b.ptr && a.len == b.len
+	    && a.inner[0] == b.inner[0] && a.inner[1] == b.inner[1];
+}
+
+/* One element of a 2D array is a whole row, so this can be large. */
 int element_size(Type t) {
-	if (is_array(t)) return t.ptr > 0 ? 4 : info[t.base].size;
-	return t.ptr > 1 ? 4 : info[t.base].size;
+	return type_size(pointee(decay(t)));
 }
 
 int type_size(Type t) {
 	if (is_array(t)) return t.len * element_size(t);
-	return t.ptr > 0 ? 4 : info[t.base].size;
+	return is_pointer(t) ? 4 : info[t.base].size;
 }
 
 bool is_unsigned_type(Type t) {
-	return t.ptr > 0 || is_array(t) || info[t.base].is_unsigned;
+	return is_pointer(t) || is_array(t) || info[t.base].is_unsigned;
 }
 
 Class type_class(Type t) {
-	if (t.ptr > 0 || is_array(t)) return CLASS_INT32;
+	if (is_pointer(t) || is_array(t)) return CLASS_INT32;
 	if (t.base == TY_FLOAT) return CLASS_FLOAT;
 	if (t.base == TY_DOUBLE) return CLASS_DOUBLE;
 	return info[t.base].size == 8 ? CLASS_INT64 : CLASS_INT32;

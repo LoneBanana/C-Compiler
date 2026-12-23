@@ -173,6 +173,10 @@ bool address_value(const Node *n, const Symbol **sym, long long *offset) {
 		*sym = n->sym;
 		*offset = 0;
 		return true;
+	case NODE_INDEX: /* a[1] of a 2D array: a row, which also stands for its first element */
+		if (!is_array(n->type) || !address_value(n->left, sym, offset) || !const_value(n->right, &c)) return false;
+		*offset += c.i * element_size(decay(n->left->type));
+		return true;
 	case NODE_UNARY: {
 		if (strcmp(n->tok->text, "&") != 0) return false;
 		const Node *target = n->left;
@@ -182,7 +186,7 @@ bool address_value(const Node *n, const Symbol **sym, long long *offset) {
 			*offset = 0;
 			return true;
 		}
-		if (target->kind == NODE_INDEX) { /* &a[3] */
+		if (target->kind == NODE_INDEX) { /* &a[3], &a[1][2] */
 			const Node *base = target->left;
 			if (!address_value(base, sym, offset) || !const_value(target->right, &c)) return false;
 			*offset += c.i * element_size(decay(base->type));
@@ -263,9 +267,10 @@ static int declare_variable(Sema *s, Node *n, Type type) {
 
 static int expr(Sema *s, Node *n);
 
+/* Can n be assigned to? A whole array cannot, including a row of a 2D array. */
 static bool is_lvalue(const Node *n) {
-	if (n->kind == NODE_NAME) return !is_array(n->type);
-	if (n->kind == NODE_INDEX) return true;
+	if (is_array(n->type)) return false;
+	if (n->kind == NODE_NAME || n->kind == NODE_INDEX) return true;
 	return n->kind == NODE_UNARY && !strcmp(n->tok->text, "*");
 }
 
@@ -407,9 +412,9 @@ static int expr(Sema *s, Node *n) {
 		if (expr(s, n->left)) return -1;
 		Type t = decay(n->left->type);
 		if (!strcmp(op, "&")) {
-			if (!is_lvalue(n->left)) return error(n, "'&' needs a variable or element");
-			n->type = n->left->type;
-			n->type.ptr++;
+			/* an array has an address too: &a[1] of a 2D array points to a row */
+			if (!is_lvalue(n->left) && !is_array(n->left->type)) return error(n, "'&' needs a variable or element");
+			if (!pointer_to(n->left->type, &n->type)) return error(n, "this pointer to an array is not supported");
 		} else if (!strcmp(op, "*")) {
 			if (!is_pointer(t)) return error(n, "'*' needs a pointer");
 			n->type = pointee(t);
@@ -496,12 +501,15 @@ static int value(Sema *s, Node *n) {
 
 /* ---------- variables ---------- */
 
+/* An array of chars, which a string can fill. */
+static bool holds_chars(Type t) {
+	return is_array(t) && t.inner[0] == 0 && t.ptr == 0 && (t.base == TY_CHAR || t.base == TY_UCHAR);
+}
+
 static int variable(Sema *s, Node *n) {
 	Type type = n->type;
 	Node *init = n->left;
-	if (type_size(type) > 1 << 20) return error(n, "'%s' is too large", n->tok->text);
-	bool from_string = init && init->kind == NODE_STR && is_array(type)
-	    && type.ptr == 0 && (type.base == TY_CHAR || type.base == TY_UCHAR);
+	bool from_string = init && init->kind == NODE_STR && holds_chars(type);
 
 	/* work out the size of "int a[] = {..}" */
 	if (is_array(type)) {
@@ -517,6 +525,7 @@ static int variable(Sema *s, Node *n) {
 		/* a string may drop its final zero to fit exactly */
 		if (count > type.len + from_string) return error(n, "too many values for '%s'", n->tok->text);
 	}
+	if (type_size(type) > 1 << 20) return error(n, "'%s' is too large", n->tok->text);
 	if (declare_variable(s, n, type)) return -1;
 
 	if (!n->sym->global) {
@@ -526,8 +535,8 @@ static int variable(Sema *s, Node *n) {
 	if (init == NULL || from_string) return 0;
 
 	if (is_array(type)) {
-		Type element = type;
-		element.len = -1;
+		Type element = pointee(decay(type));
+		if (is_array(element)) return error(n, "initializing a 2D or 3D array is not supported yet");
 		for (Node **v = &init->left; *v != NULL; v = &(*v)->next) {
 			if (value(s, *v)) return -1;
 			if (!assignable(element, (*v)->type, *v)) return error(*v, "wrong type in initializer");
