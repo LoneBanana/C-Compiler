@@ -13,7 +13,8 @@ Every program ends up as one of:
     pass         same output
     miscompiled  different output, or Verilog that does not build
     timeout      the simulation did not finish
-    crash        the compiler itself died
+    crash        the compiler itself died, or the hardware stopped with a
+                 fault (stack overflow, or a jump to a missing state)
     rejected     the compiler said it does not support the program
     invalid      not a fair test: the host cannot build it, or it has
                  undefined behaviour, so there is no right answer
@@ -120,6 +121,9 @@ def simulate(prefix, args):
         return ("timeout", f"still running after {args.timeout:.0f} seconds"), ""
     if "timeout" in output.splitlines():
         return ("timeout", f"still running after {args.cycles} cycles"), output
+    fault = next((line for line in output.splitlines() if line.startswith("fault: ")), None)
+    if fault:  # the hardware stopped itself: stack overflow, or a jump to a missing state
+        return ("crash", "the hardware stopped with " + fault), output
     return None, output
 
 
@@ -131,7 +135,7 @@ def check_failure(source, expected, work, args, verdict):
         return verdict("crash", "the compiler did not finish")
     if code < 0:
         return verdict("crash", f"the compiler was killed by signal {-code}")
-    if code == 0:  # compiled: the failure must come from the hardware
+    if code == 0:  # compiled: the failure must come from the hardware (a fault)
         problem, output = simulate(prefix, args)
         if problem and problem[0] == "timeout":
             return verdict(*problem)

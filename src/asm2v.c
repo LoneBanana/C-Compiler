@@ -595,6 +595,7 @@ static void write_state(FILE *out, const Instr *in, int index) {
 }
 
 static void write_module(const Asm *a, FILE *out, long mem_words) {
+	long data_words = (a->n_data + 3L) / 4;
 	fprintf(out,
 	    "// Generated from assembly. One state per instruction.\n"
 	    "`timescale 1ns/1ns\n"
@@ -605,6 +606,7 @@ static void write_module(const Asm *a, FILE *out, long mem_words) {
 	    "    output reg  [31:0] out_port,\n"
 	    "    output reg         out_valid,  // high for one clock per `out`\n"
 	    "    output reg         done,\n"
+	    "    output reg  [1:0]  fault,      // why it stopped: 0 halt, 1 stack overflow, 2 a missing state\n"
 	    "    output wire [31:0] result      // r0; main's return value once done\n"
 	    ");\n"
 	    "    reg [31:0] mem [0:MEM_WORDS-1];\n"
@@ -612,6 +614,8 @@ static void write_module(const Asm *a, FILE *out, long mem_words) {
 	    "    reg        flag_n, flag_z, flag_c, flag_v;\n"
 	    "    reg [31:0] state;\n"
 	    "    integer    i;\n\n"
+	    "    // the data is in words 1 to %ld; the stack must stay above it\n"
+	    "    localparam STACK_LIMIT = %ld;\n\n"
 	    "    assign result = r0;\n\n"
 	    "    function [3:0] compare(input [31:0] a, input [31:0] b);\n"
 	    "        reg [31:0] d;\n"
@@ -650,7 +654,7 @@ static void write_module(const Asm *a, FILE *out, long mem_words) {
 	    "            shalf = {{16{v[15]}}, v[15:0]};\n"
 	    "        end\n"
 	    "    endfunction\n\n",
-	    mem_words);
+	    mem_words, data_words, 4 * (1 + data_words));
 	write_units(out, a->used);
 	fputs("    initial begin\n"
 	      "        for (i = 0; i < MEM_WORDS; i = i + 1) mem[i] = 32'd0;\n", out);
@@ -667,15 +671,22 @@ static void write_module(const Asm *a, FILE *out, long mem_words) {
 	    "        if (rst) begin\n"
 	    "            state <= 0;\n"
 	    "            done <= 1'b0;\n"
+	    "            fault <= 2'd0;\n"
 	    "            out_port <= 32'd0;\n"
 	    "            sp <= MEM_WORDS * 4;  // the stack grows down from the top\n"
 	    "            lr <= 32'd0;\n"
 	    "            {flag_n, flag_z, flag_c, flag_v} <= 4'd0;\n"
+	    "        end else if (!done && (sp < STACK_LIMIT || sp > MEM_WORDS * 4)) begin\n"
+	    "            fault <= 2'd1;  // the last state took the stack into the data, or below 0\n"
+	    "            done <= 1'b1;\n"
 	    "        end else if (!done) begin\n"
 	    "            case (state)\n", out);
 	for (int i = 0; i < a->n_code; i++) write_state(out, &a->code[i], i);
 	fputs(
-	    "            default: done <= 1'b1;\n"
+	    "            default: begin  // a jump to a state that does not exist\n"
+	    "                fault <= 2'd2;\n"
+	    "                done <= 1'b1;\n"
+	    "            end\n"
 	    "            endcase\n"
 	    "        end\n"
 	    "    end\n"
