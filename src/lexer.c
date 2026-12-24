@@ -39,23 +39,67 @@ void free_tokens(Token *toks, int count) {
 	free(toks);
 }
 
-/* Reads one character of a string or character literal, handling escapes. */
+/* The value of a hex digit, or -1 if c is not one. */
+static int hex_digit(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+/* Reads one character of a string or character literal, handling escapes.
+ * Gives its value, 0 to 255, or -1 after printing an error.
+ *
+ * The escapes are C's: \n \t \r \a \b \f \v \\ \' \" \?, up to three octal
+ * digits (\0, \12, \101), and \x followed by any number of hex digits
+ * (\x41). The value must fit in one byte, as clang also requires. */
 static int literal_char(const char *buf, int *i, int line) {
 	char c = buf[(*i)++];
 	if (c != '\\') return (unsigned char) c;
 
 	char e = buf[(*i)++];
 	switch (e) {
+	case 0: /* the file ends right after the backslash: step back onto the end */
+		(*i)--;
+		fprintf(stderr, "line %d: error: the file ends inside a quote\n", line);
+		return -1;
 	case 'n':  return '\n';
 	case 't':  return '\t';
 	case 'r':  return '\r';
-	case '0':  return '\0';
+	case 'a':  return '\a';
+	case 'b':  return '\b';
+	case 'f':  return '\f';
+	case 'v':  return '\v';
 	case '\\': return '\\';
 	case '\'': return '\'';
 	case '"':  return '"';
+	case '?':  return '?';
 	}
-	fprintf(stderr, "line %d: error: unsupported escape '\\%c'\n", line, e);
-	return -1;
+
+	int value = 0;
+	if (e >= '0' && e <= '7') { /* octal: this digit and up to two more */
+		value = e - '0';
+		for (int k = 0; k < 2 && buf[*i] >= '0' && buf[*i] <= '7'; k++) {
+			value = value * 8 + (buf[(*i)++] - '0');
+		}
+	} else if (e == 'x') { /* hex: as many digits as follow */
+		if (hex_digit(buf[*i]) < 0) {
+			fprintf(stderr, "line %d: error: \\x needs at least one hex digit\n", line);
+			return -1;
+		}
+		while (hex_digit(buf[*i]) >= 0) {
+			value = value * 16 + hex_digit(buf[(*i)++]);
+			if (value > 255) break; /* already too big; stop before it can overflow */
+		}
+	} else {
+		fprintf(stderr, "line %d: error: unsupported escape '\\%c'\n", line, e);
+		return -1;
+	}
+	if (value > 255) {
+		fprintf(stderr, "line %d: error: escape sequence out of range (more than 255)\n", line);
+		return -1;
+	}
+	return value;
 }
 
 int lex(const trie *words, const char *buf, Token **out) {
