@@ -6,3 +6,6 @@ bin/
 
 # downloaded benchmark suites
 bench/suites/
+
+# private notes that explain the project, kept out of the repository
+explained/
