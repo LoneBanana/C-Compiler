@@ -118,3 +118,7 @@ verilator`), which is much faster on large programs, and Icarus otherwise;
 Programs that use `long` are adjusted on the host side, where it is 8 bytes.
 The programs in `bench/programs` were written for this compiler, so their pass
 rate says nothing about how much of a standard benchmark suite it accepts.
+
+## License
+
+MIT; see [LICENSE](LICENSE).
