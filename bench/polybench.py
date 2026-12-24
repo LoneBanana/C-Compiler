@@ -97,7 +97,7 @@ def main():
 
     kernels = [SUITE / line.strip() for line in (SUITE / "utilities" / "benchmark_list").read_text().split()]
     run_args = argparse.Namespace(cc=os.environ.get("CC", "gcc"), driver=str(run.ROOT / "bin" / "driver"),
-                                  memory=65536, timeout=300, cycles=100_000_000)
+                                  memory=0, timeout=300, cycles=100_000_000)
     needs, ready = {}, []
     for source in sorted(kernels, key=lambda p: p.stem):
         text = preprocess(source, args.dataset)

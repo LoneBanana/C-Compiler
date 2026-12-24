@@ -82,6 +82,12 @@ def first_error(output):
     return next((line for line in lines if "error" in line), lines[0] if lines else "")
 
 
+def compile_command(source, prefix, args):
+    """bin/driver's command line. Without --memory the compiler sizes the memory itself."""
+    memory = ["-m", str(args.memory)] if getattr(args, "memory", 0) else []
+    return [args.driver] + memory + ["-o", str(prefix), str(source)]
+
+
 def expectation(source):
     """The text after `// expect:` on the first line, or None for an ordinary program."""
     with open(source, errors="replace") as file:
@@ -120,7 +126,7 @@ def simulate(prefix, args):
 def check_failure(source, expected, work, args, verdict):
     """A program that must fail: the compiler or the hardware must print `expected`."""
     prefix = work / "ours"
-    code, output = run([args.driver, "-m", str(args.memory), "-o", str(prefix), str(source)], args.timeout)
+    code, output = run(compile_command(source, prefix, args), args.timeout)
     if code is None:
         return verdict("crash", "the compiler did not finish")
     if code < 0:
@@ -163,7 +169,7 @@ def check(source, work, args):
     # 2. our compiler
     prefix = work / "ours"
     start = time.perf_counter()
-    code, output = run([args.driver, "-m", str(args.memory), "-o", str(prefix), str(source)], args.timeout)
+    code, output = run(compile_command(source, prefix, args), args.timeout)
     row["compile_ms"] = round((time.perf_counter() - start) * 1000)
     if code is None:
         return verdict("crash", "the compiler did not finish")
@@ -193,7 +199,8 @@ def main():
     parser.add_argument("paths", nargs="*", type=Path, help="C files or folders of them")
     parser.add_argument("--cc", default=os.environ.get("CC", "gcc"), help="reference compiler")
     parser.add_argument("--driver", default=str(ROOT / "bin" / "driver"), help="compiler under test")
-    parser.add_argument("--memory", type=int, default=65536, help="words of memory in the hardware")
+    parser.add_argument("--memory", type=int, default=0,
+                        help="words of memory in the hardware (default: the compiler's own choice)")
     parser.add_argument("--timeout", type=float, default=120, help="seconds allowed for each step")
     parser.add_argument("--simulator", choices=["verilator", "icarus"], default=default_simulator())
     parser.add_argument("--cycles", type=int, default=10_000_000, help="clock cycles the hardware may run")

@@ -133,7 +133,7 @@ def main():
     safe = safe_functions(include)
     csmith_args = ["--max-array-dim", str(args.max_array_dim)] + (["--no-pointers"] if args.no_pointers else [])
     run_args = argparse.Namespace(cc=os.environ.get("CC", "gcc"), driver=str(run.ROOT / "bin" / "driver"),
-                                  memory=65536, timeout=args.timeout, cycles=args.cycles,
+                                  memory=0, timeout=args.timeout, cycles=args.cycles,
                                   simulator=args.simulator)
 
     count = collections.Counter()

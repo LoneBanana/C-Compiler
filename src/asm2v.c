@@ -682,6 +682,25 @@ static void write_module(const Asm *a, FILE *out, long mem_words) {
 	    "endmodule\n", out);
 }
 
+/* An upper bound on the stack, in bytes: every push and every `sub sp, sp,
+ * #n` in the program, added up as if all were in use at once.
+ *
+ * The compiler pops what an expression pushed before that push can run
+ * again, and without recursion a function is on the stack at most once, so a
+ * compiled program never needs more. It is loose by the pushes (a few
+ * kilobytes even for a large program) but safe. With recursion it can be too
+ * small: pass -m. */
+static long stack_bound(const Asm *a) {
+	enum { SP = 13 };
+	long bytes = 0;
+	for (int i = 0; i < a->n_code; i++) {
+		const Instr *in = &a->code[i];
+		if (in->op == I_PUSH) bytes += 4; /* a register list is already one per register */
+		if (in->op == I_SUB && in->rd == SP && in->rn == SP && in->rm < 0) bytes += in->imm;
+	}
+	return bytes;
+}
+
 int asm_to_verilog(const char *asm_path, FILE *out, long mem_words) {
 	FILE *f = fopen(asm_path, "r");
 	if (f == NULL) {
@@ -692,10 +711,16 @@ int asm_to_verilog(const char *asm_path, FILE *out, long mem_words) {
 	int result = -1;
 	if (read_asm(&a, f) || resolve(&a)) goto done;
 
+	/* Memory: word 0 is unused, the data starts at word 1, and the stack
+	 * grows down from the top. */
 	long data_words = (a.n_data + 3L) / 4;
-	if (mem_words == 0) { /* room for the data and a stack */
+	long stack_words = (stack_bound(&a) + 3) / 4;
+	if (mem_words == 0) { /* room for the data, the stack, and 512 words to spare */
 		mem_words = 1024;
-		while (mem_words < data_words + 512L) mem_words *= 2;
+		while (mem_words < data_words + stack_words + 512L) mem_words *= 2;
+	} else if (mem_words < 1 + data_words + stack_words) {
+		fprintf(stderr, "warning: the stack may need up to %ld words, and %ld words of memory "
+		        "leave %ld after the data\n", stack_words, mem_words, mem_words - 1 - data_words);
 	}
 	if (mem_words <= data_words + 1L) {
 		fprintf(stderr, "error: %ld words of memory cannot hold %ld words of data\n", mem_words, data_words);
