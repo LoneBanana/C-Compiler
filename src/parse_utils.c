@@ -710,7 +710,10 @@ static int bracketed_size(Parser *p, int *len) {
  * Either way there may be at most three sizes in all. */
 static int array_suffix(Parser *p, Type *type) {
 	enum { MOST = 3 };
-	int sizes[MOST + 2]; /* room for what a typedef adds, to report it */
+	/* Up to MOST sizes are written here, and a typedef'd array adds up to MOST
+	 * of its own, so the list can briefly hold 2 * MOST before the check below
+	 * refuses it. (MOST + 2 was one too few: `cube x[1][2][3]` with a 3D cube.) */
+	int sizes[2 * MOST];
 	int count = 0;
 	const Token *start = peek(p);
 	while (is_word(peek(p), "[")) {
