@@ -5,7 +5,7 @@ Each program is built twice: by the host compiler and run natively, and by
 bin/driver into Verilog and simulated with Icarus. A program prints with
 __out(x) and returns a value from main; both must match.
 
-    python3 bench/run.py                     # bench/programs and examples
+    python3 bench/run.py                     # bench/programs, bench/must_fail and examples
     python3 bench/run.py some/dir one.c      # your own choice
     CC=gcc-15 python3 bench/run.py           # a different reference compiler
 
@@ -17,6 +17,11 @@ Every program ends up as one of:
     rejected     the compiler said it does not support the program
     invalid      not a fair test: the host cannot build it, or it has
                  undefined behaviour, so there is no right answer
+
+A program whose first line is `// expect: some text` must fail instead: it
+passes only if the compiler or the simulated hardware prints that text, and
+it is not built by the host. bench/must_fail holds these, as .c files or as
+hand-written .s files.
 """
 import argparse
 import csv
@@ -77,6 +82,59 @@ def first_error(output):
     return next((line for line in lines if "error" in line), lines[0] if lines else "")
 
 
+def expectation(source):
+    """The text after `// expect:` on the first line, or None for an ordinary program."""
+    with open(source, errors="replace") as file:
+        found = re.match(r"\s*//\s*expect:\s*(.+?)\s*$", file.readline())
+    return found.group(1) if found else None
+
+
+def simulate(prefix, args):
+    """Builds and runs the simulation of prefix.v. Returns (problem, output):
+    problem is None if it ran to the end, else a (status, detail) pair."""
+    testbench = str(ROOT / "verilog" / "tb.v")
+    if getattr(args, "simulator", default_simulator()) == "verilator":
+        # -O0: building takes seconds instead of minutes, and running is still much faster than Icarus
+        code, output = run(["verilator", "--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style",
+                            "-O0", "-CFLAGS", "-O0", "--output-split", "5000", "--top-module", "tb",
+                            "-Mdir", f"{prefix}_vl", testbench, f"{prefix}.v", "-o", "sim"], args.timeout)
+        simulation = [f"{prefix}_vl/sim"]
+    else:
+        code, output = run(["iverilog", "-o", f"{prefix}.vvp", testbench, f"{prefix}.v"], args.timeout)
+        simulation = ["vvp", f"{prefix}.vvp"]
+    if code is None:
+        shutil.rmtree(f"{prefix}_vl", ignore_errors=True)
+        return ("timeout", f"building the simulator took over {args.timeout:.0f} seconds"), ""
+    if code != 0:
+        shutil.rmtree(f"{prefix}_vl", ignore_errors=True)
+        return ("miscompiled", "bad Verilog: " + first_error(output)), output
+    code, output = run(simulation + [f"+max={args.cycles}"], args.timeout)
+    shutil.rmtree(f"{prefix}_vl", ignore_errors=True)  # tens of megabytes each
+    if code is None:
+        return ("timeout", f"still running after {args.timeout:.0f} seconds"), ""
+    if "timeout" in output.splitlines():
+        return ("timeout", f"still running after {args.cycles} cycles"), output
+    return None, output
+
+
+def check_failure(source, expected, work, args, verdict):
+    """A program that must fail: the compiler or the hardware must print `expected`."""
+    prefix = work / "ours"
+    code, output = run([args.driver, "-m", str(args.memory), "-o", str(prefix), str(source)], args.timeout)
+    if code is None:
+        return verdict("crash", "the compiler did not finish")
+    if code < 0:
+        return verdict("crash", f"the compiler was killed by signal {-code}")
+    if code == 0:  # compiled: the failure must come from the hardware
+        problem, output = simulate(prefix, args)
+        if problem and problem[0] == "timeout":
+            return verdict(*problem)
+    if expected in output:
+        return verdict("pass")
+    found = first_error(output) or "nothing"
+    return verdict("miscompiled", f"expected '{expected}', got '{found}'")
+
+
 def check(source, work, args):
     """Returns a row for the report."""
     row = {"program": os.path.relpath(source, ROOT), "status": "", "cycles": "", "compile_ms": "", "detail": ""}
@@ -84,6 +142,10 @@ def check(source, work, args):
     def verdict(status, detail=""):
         row.update(status=status, detail=detail)
         return row
+
+    expected = expectation(source)
+    if expected is not None:
+        return check_failure(source, expected, work, args, verdict)
 
     # 1. what the answer should be
     host_c, host = work / "host.c", work / "host"
@@ -111,28 +173,9 @@ def check(source, work, args):
         return verdict("rejected", first_error(output))
 
     # 3. simulate
-    testbench = str(ROOT / "verilog" / "tb.v")
-    if getattr(args, "simulator", default_simulator()) == "verilator":
-        # -O0: building takes seconds instead of minutes, and running is still much faster than Icarus
-        code, output = run(["verilator", "--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style",
-                            "-O0", "-CFLAGS", "-O0", "--output-split", "5000", "--top-module", "tb",
-                            "-Mdir", f"{prefix}_vl", testbench, f"{prefix}.v", "-o", "sim"], args.timeout)
-        simulation = [f"{prefix}_vl/sim"]
-    else:
-        code, output = run(["iverilog", "-o", f"{prefix}.vvp", testbench, f"{prefix}.v"], args.timeout)
-        simulation = ["vvp", f"{prefix}.vvp"]
-    if code is None:
-        shutil.rmtree(f"{prefix}_vl", ignore_errors=True)
-        return verdict("timeout", f"building the simulator took over {args.timeout:.0f} seconds")
-    if code != 0:
-        shutil.rmtree(f"{prefix}_vl", ignore_errors=True)
-        return verdict("miscompiled", "bad Verilog: " + first_error(output))
-    code, output = run(simulation + [f"+max={args.cycles}"], args.timeout)
-    shutil.rmtree(f"{prefix}_vl", ignore_errors=True)  # tens of megabytes each
-    if code is None:
-        return verdict("timeout", f"still running after {args.timeout:.0f} seconds")
-    if "timeout" in output.splitlines():
-        return verdict("timeout", f"still running after {args.cycles} cycles")
+    problem, output = simulate(prefix, args)
+    if problem:
+        return verdict(*problem)
     cycles = re.search(r"after (\d+) cycles", output)
     row["cycles"] = int(cycles.group(1)) if cycles else ""
 
@@ -157,8 +200,12 @@ def main():
     args = parser.parse_args()
 
     sources = []
-    for path in args.paths or [ROOT / "bench" / "programs", ROOT / "examples"]:
-        sources += sorted(path.rglob("*.c")) if path.is_dir() else [path]
+    for path in args.paths or [ROOT / "bench" / "programs", ROOT / "bench" / "must_fail", ROOT / "examples"]:
+        if path.is_dir():  # assembly only when it says how it must fail: it has no host side
+            found = list(path.rglob("*.c")) + [s for s in path.rglob("*.s") if expectation(s) is not None]
+            sources += sorted(found)
+        else:
+            sources.append(path)
     if not sources:
         sys.exit("no C files found")
 
