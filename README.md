@@ -82,6 +82,14 @@ but a divider or a `double` multiplier built this way would force a very slow
 clock on a real FPGA. Spreading them over several clocks is still to be done.
 Nothing has been synthesized; it has only been simulated.
 
+Memory holds the data at the bottom and the stack, growing down, at the top.
+Unless `-m` gives its size, it is made big enough for the data and for every
+function's stack space at once, which is always enough for a program without
+recursion. If the stack still runs into the data, or a jump goes to a state
+that does not exist, the hardware stops and sets its `fault` output (1 and 2);
+the testbench prints `fault: stack overflow` or `fault: jump to a missing
+state` instead of the result.
+
 ## The assembly
 
 `mov mvn add sub rsb mul sdiv udiv and orr eor lsl lsr asr sxtb uxtb sxth uxth
@@ -96,15 +104,22 @@ such as `add.i64`, `mul.f32`, `cmp.f64` and `cvt.f64.i32` (to.from). They read
 
 It looks like ARM but is not binary compatible. Memory is addressed in bytes,
 lowest byte first; loads and stores have only the `[rn, #offset]` form and
-addresses must be aligned to the size. Stack overflow is not detected.
+addresses must be aligned to the size. A stack overflow stops the hardware
+with a fault (see above); other addresses are not checked.
 
 ## Checking correctness
 
 `make check` builds every program in `bench/programs` and `examples` twice, once
 with the host's `gcc` (Apple clang on a Mac) and once through this compiler and
-Icarus, and compares everything printed with `__out` and the value of `main`.
-It reports each program as passed, miscompiled, timed out, crashed, rejected
-(unsupported) or invalid (undefined behaviour, so there is no right answer).
+a simulator, and compares everything printed with `__out` and the value of
+`main`. It reports each program as passed, miscompiled, timed out, crashed (the
+compiler died, or the hardware stopped with a fault), rejected (unsupported) or
+invalid (undefined behaviour, so there is no right answer).
+
+The programs in `bench/must_fail` must fail instead: each begins with
+`// expect: some text`, and passes only if the compiler or the hardware prints
+that text. They check error messages and faults, and may be hand-written
+assembly.
 
     make check
     python3 bench/run.py some/folder one.c
@@ -112,8 +127,10 @@ It reports each program as passed, miscompiled, timed out, crashed, rejected
     python3 bench/fuzz.py --count 200     # random programs from Csmith
 
 The hardware is simulated with Verilator when it is installed (`brew install
-verilator`), which is much faster on large programs, and Icarus otherwise;
-`--simulator icarus` picks it. Both report the same cycle counts.
+verilator`), and Icarus otherwise; `--simulator icarus` picks it. Both report
+the same cycle counts. Verilator takes a while to build each program, then
+runs much faster on floating-point work (about 8 times, on a `double` loop)
+and only a little faster on integer work (about 1.3 times).
 
 Programs that use `long` are adjusted on the host side, where it is 8 bytes.
 The programs in `bench/programs` were written for this compiler, so their pass

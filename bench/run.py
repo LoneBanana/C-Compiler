@@ -2,8 +2,9 @@
 """Checks the compiler against a normal C compiler, program by program.
 
 Each program is built twice: by the host compiler and run natively, and by
-bin/driver into Verilog and simulated with Icarus. A program prints with
-__out(x) and returns a value from main; both must match.
+bin/driver into Verilog and simulated, with Verilator if it is installed and
+Icarus otherwise. A program prints with __out(x) and returns a value from
+main; both must match.
 
     python3 bench/run.py                     # bench/programs, bench/must_fail and examples
     python3 bench/run.py some/dir one.c      # your own choice

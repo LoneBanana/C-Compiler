@@ -4,12 +4,19 @@ Measured on 23 December 2026 with the compiler as of commit `7b25431`, on a
 Mac (Apple M5, macOS 26.6) with Apple clang 21.0.0, Verilator 5.054 and
 Csmith 2.3.0.
 
+Checked again later the same day, at commit `cdec567`, after fixes to the
+default memory size, stack-overflow detection and escape sequences: every
+PolyBench result and cycle count below came out the same, and 40 new Csmith
+programs were added to the table.
+
 ## How a result is checked
 
 Every program is compiled twice: by clang, for the Mac, and by this compiler,
 to Verilog that Verilator simulates. Each value the program writes with
-`__out` must come out the same, bit for bit. Both sides use the sizes of
-32-bit ARM (`long` is 4 bytes).
+`__out` must come out the same, bit for bit. On the Mac side, `long` is
+rewritten to the 4 bytes it has on 32-bit ARM. Pointers stay 8 bytes there,
+which matters only to a program that looks at a pointer's bytes or turns it
+into a whole number.
 
 clang's build runs with AddressSanitizer and UndefinedBehaviorSanitizer. A
 program they object to, or one that clang's build cannot finish in time, is
@@ -23,7 +30,9 @@ PolyBench/C and `fuzz.py` runs Csmith.
 
     make check
 
-The 10 programs in `bench/programs` and `examples` all pass.
+The 12 programs in `bench/programs` and `examples` all pass, and so do the 5
+in `bench/must_fail`, which pass only if the compiler or the hardware fails
+with the message they expect.
 
 ## PolyBench/C 4.2.1
 
@@ -68,9 +77,11 @@ no math library yet. (Before 2D and 3D arrays were added, 2 kernels ran.)
 | trisolv | 129,998 |
 | trmm | 643,900 |
 
-A cycle is one clock of the simulated hardware, which carries out one
-instruction per clock. Nothing has been synthesized for an FPGA yet, so there
-is no clock speed and no area: these counts are not yet times.
+A cycle is one clock of the simulated hardware. It carries out one
+instruction per clock, except that a `push` or `pop` of several registers
+takes one clock per register, and the testbench's count includes one clock
+more than the instructions run. Nothing has been synthesized for an FPGA yet,
+so there is no clock speed and no area: these counts are not yet times.
 
 ## Csmith (random programs)
 
@@ -78,19 +89,25 @@ is no clock speed and no area: these counts are not yet times.
     python3 bench/fuzz.py --first 1101 --count 100 --no-pointers --timeout 900 --cycles 2000000000
     python3 bench/fuzz.py --first 5001 --count 40 --no-pointers --max-array-dim 3 --timeout 600 --cycles 500000000
     python3 bench/fuzz.py --first 6001 --count 40 --max-array-dim 3 --timeout 600 --cycles 500000000
+    python3 bench/fuzz.py --first 7001 --count 40 --max-array-dim 3 --timeout 600 --cycles 500000000
 
-Csmith writes random C programs that print a checksum of all their variables.
-It is told to leave out what the compiler does not support: structs, unions,
-bit-fields, `volatile`, `const`, the comma operator and jumps.
+Csmith writes random C programs that print a checksum of all their global
+variables. It is told to leave out what the compiler does not support:
+structs, unions, bit-fields, `volatile`, `const`, the comma operator and
+jumps. It writes no floating point unless asked, and it is not asked yet, so
+these programs do not test `float` and `double`.
 
 | Programs | Run | Pass | Wrong | Not fair |
 |---|---:|---:|---:|---:|
 | seeds 1101–1200, no pointers, 1D arrays | 100 | 96 | 0 | 4 |
 | seeds 5001–5040, no pointers, up to 3D arrays | 40 | 40 | 0 | 0 |
 | seeds 6001–6040, pointers, up to 3D arrays | 40 | 38 | 0 | 2 |
+| seeds 7001–7040, pointers, up to 3D arrays, at `cdec567` | 40 | 39 | 0 | 1 |
 
-All six unfair tests are programs whose clang build, with the sanitizers, was
-still running at the time limit.
+Six of the unfair tests are programs whose clang build, with the
+sanitizers, was still running at the time limit. The seventh, seed 7001, gave
+no answer either: run again by hand, clang's build printed nothing in a
+minute.
 
 Twelve of seeds 5001–5040 first timed out while the machine was heavily
 loaded by other work. Run again, eleven passed. Seed 5011 is the largest
